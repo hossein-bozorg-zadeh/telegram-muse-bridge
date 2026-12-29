@@ -1,0 +1,1716 @@
+"""Core library for the owner's Muse Telegram bridge (written from scratch).
+
+Stdlib only. Contains:
+- Config loading (local JSON, no secrets ever).
+- Update normalisation (text, caption, media file_ids preserved for the
+  agent to download and inspect later; voice transcription is an agent-side
+  step, deliberately not done in the listener).
+- Relevance rules (owner private chat, approved-contact private chat with
+  owner approval flow for strangers, allowlisted groups with
+  mention/reply/keyword gating, safe first-owner pairing adoption).
+- A durable queue store: append-only JSONL with fsync, offset advanced only
+  after the queue write is durable, dedupe by update_id, and a
+  pending/claimed/handled/failed state machine with claim tokens so a reply
+  is sent exactly once even across crashes.
+
+State files (under the state dir, mode 0600 where practical):
+  queue.jsonl   append-only records, one JSON object per line
+  state.json    offset, seen update_ids, per-update status, drop counter
+  state.lock    flock file serialising all mutations
+  heartbeat.json listener liveness (written by listener.py)
+  pairing.json  short-lived first-owner pairing flag (agent-created only)
+  contacts.json approved-contact state (pending/approved/declined)
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "local.json"
+DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
+MAX_SEEN_IDS = 5000
+PAIRING_TTL_SECONDS = 600
+CONTACT_DECLINE_COOLDOWN_SECONDS = 30 * 24 * 3600
+CONTACT_NOTICE_INTERVAL_SECONDS = 24 * 3600
+MAX_PENDING_CONTACTS_SURFACED = 20
+CONTACT_TEXT_CAP = 2000
+
+MEDIA_KINDS = ("photo", "document", "voice", "audio", "video",
+               "video_note", "animation", "sticker")
+
+
+# --------------------------------------------------------------------------
+# Config
+# --------------------------------------------------------------------------
+
+class Config:
+    """Local bridge config. Holds IDs and policy only, never secrets."""
+
+    def __init__(self, data: dict | None = None, path: Path | None = None):
+        data = data or {}
+        self.path = path
+        self.owner_ids = [int(x) for x in data.get("owner_ids", [])]
+        self.group_ids = [int(x) for x in data.get("group_ids", [])]
+        self.approved_contact_ids = [
+            int(x) for x in data.get("approved_contact_ids", [])]
+        self.bot_username = (data.get("bot_username") or "").lstrip("@")
+        self.bot_id = data.get("bot_id")
+        self.bot_name_keywords = [str(k) for k in data.get("bot_name_keywords", [])]
+        self.state_dir = Path(data.get("state_dir") or DEFAULT_STATE_DIR).expanduser()
+        self.poll_timeout = int(data.get("poll_timeout", 50))
+        self.typing_interval = float(data.get("typing_interval_seconds", 4))
+        self.typing_max_seconds = float(data.get("typing_max_seconds", 600))
+        self.claim_lease_seconds = float(data.get("claim_lease_seconds", 600))
+        self.max_attempts = int(data.get("max_attempts", 5))
+        self._raw = data
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "Config":
+        path = Path(path or os.environ.get("TG_BRIDGE_CONFIG")
+                    or DEFAULT_CONFIG_PATH).expanduser()
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            data = {}
+        cfg = cls(data, path=path)
+        if os.environ.get("TG_BRIDGE_STATE"):
+            cfg.state_dir = Path(os.environ["TG_BRIDGE_STATE"]).expanduser()
+        return cfg
+
+    def public_dict(self) -> dict:
+        return {
+            "owner_ids": self.owner_ids,
+            "group_ids": self.group_ids,
+            "approved_contact_ids": self.approved_contact_ids,
+            "bot_username": self.bot_username,
+            "bot_id": self.bot_id,
+            "bot_name_keywords": self.bot_name_keywords,
+            "state_dir": str(self.state_dir),
+            "poll_timeout": self.poll_timeout,
+            "config_path": str(self.path) if self.path else None,
+        }
+
+    def _persist(self, data: dict) -> None:
+        if self.path is None:
+            raise RuntimeError("config has no path; cannot persist")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.path.with_name(self.path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.path)
+        self._raw = data
+
+    def adopt_owner(self, user_id: int) -> None:
+        """Persist ``user_id`` as the (first) owner in the local config file."""
+        data = dict(self._raw)
+        owners = [int(x) for x in data.get("owner_ids", [])]
+        if user_id not in owners:
+            owners.append(user_id)
+        data["owner_ids"] = owners
+        self._persist(data)
+        self.owner_ids = owners
+
+    def add_owner(self, user_id: int) -> list[int]:
+        """Persist an additional owner account (Owner may have several).
+
+        All owner_ids get identical access; owner_ids[0] remains the
+        primary chat for approved-contact forwarding.
+        """
+        self.adopt_owner(int(user_id))
+        return list(self.owner_ids)
+
+    def allow_group(self, chat_id: int, title: str | None = None) -> dict:
+        """Persist a group chat ID as allowlisted (owner-confirmed only)."""
+        chat_id = int(chat_id)
+        if chat_id == 0:
+            raise ValueError("chat_id must be non-zero")
+        data = dict(self._raw)
+        groups = [int(x) for x in data.get("group_ids", [])]
+        already = chat_id in groups
+        if not already:
+            groups.append(chat_id)
+        data["group_ids"] = groups
+        if title:
+            titles = dict(data.get("group_titles") or {})
+            titles[str(chat_id)] = str(title)
+            data["group_titles"] = titles
+        self._persist(data)
+        self.group_ids = groups
+        return {"ok": True, "chat_id": chat_id, "title": title,
+                "already_allowlisted": already, "group_ids": groups}
+
+    def set_approved_contact(self, user_id: int, approved: bool) -> dict:
+        """Persist/remove an approved contact ID in the local config."""
+        user_id = int(user_id)
+        if user_id <= 0:
+            raise ValueError("user_id must be a positive Telegram user ID")
+        data = dict(self._raw)
+        ids = [int(x) for x in data.get("approved_contact_ids", [])]
+        already = user_id in ids
+        if approved and not already:
+            ids.append(user_id)
+        if not approved and already:
+            ids.remove(user_id)
+        data["approved_contact_ids"] = ids
+        if already != approved:
+            self._persist(data)
+        self.approved_contact_ids = ids
+        return {"ok": True, "user_id": user_id, "approved": approved,
+                "already": already == approved,
+                "approved_contact_ids": ids}
+
+
+# --------------------------------------------------------------------------
+# Update normalisation
+# --------------------------------------------------------------------------
+
+def _media_entries(message: dict) -> list[dict]:
+    entries = []
+    for kind in MEDIA_KINDS:
+        value = message.get(kind)
+        if not value:
+            continue
+        if kind == "photo" and isinstance(value, list):
+            variants = [{
+                "file_id": v.get("file_id"),
+                "file_unique_id": v.get("file_unique_id"),
+                "width": v.get("width"), "height": v.get("height"),
+                "file_size": v.get("file_size"),
+            } for v in value]
+            largest = max(variants, key=lambda v: (v.get("file_size") or 0,
+                                                   (v.get("width") or 0)
+                                                   * (v.get("height") or 0)))
+            entries.append({"kind": "photo", **largest, "variants": variants})
+        elif isinstance(value, dict):
+            entry = {"kind": kind}
+            for key in ("file_id", "file_unique_id", "file_size", "mime_type",
+                        "file_name", "width", "height", "duration",
+                        "performer", "title", "emoji", "is_animated",
+                        "is_video"):
+                if value.get(key) is not None:
+                    entry[key] = value[key]
+            thumb = value.get("thumbnail") or value.get("thumb")
+            if isinstance(thumb, dict) and thumb.get("file_id"):
+                entry["thumbnail_file_id"] = thumb["file_id"]
+            entries.append(entry)
+    return entries
+
+
+def normalize_update(update: dict, *, received_at: float | None = None) -> dict | None:
+    """Normalise a Telegram update into a queue record (or None if no message).
+
+    Handles ``message`` and ``callback_query`` (inline-button clicks). A
+    callback becomes a record whose text is ``[button] <callback_data>`` so
+    the agent sees clearly that it came from a button, not typed text.
+    """
+    callback = update.get("callback_query")
+    if isinstance(callback, dict):
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        sender = callback.get("from") or {}
+        data = callback.get("data") or ""
+        return {
+            "update_id": update.get("update_id"),
+            "received_at": received_at if received_at is not None else time.time(),
+            "message_id": message.get("message_id"),
+            "message_thread_id": message.get("message_thread_id"),
+            "date": message.get("date"),
+            "chat_id": chat.get("id"),
+            "chat_type": chat.get("type"),
+            "chat_title": chat.get("title"),
+            "from_id": sender.get("id"),
+            "from_username": sender.get("username"),
+            "from_name": " ".join(
+                x for x in (sender.get("first_name"), sender.get("last_name")) if x) or None,
+            "from_is_bot": bool(sender.get("is_bot")),
+            "from_language_code": sender.get("language_code"),
+            "text": f"[button] {data}",
+            "caption": "",
+            "entities": [],
+            "reply_to_message_id": None,
+            "reply_to_from_id": None,
+            "media": [],
+            "needs_download": False,
+            "needs_transcription": False,
+            "is_callback": True,
+            "callback_query_id": callback.get("id"),
+            "callback_data": data,
+        }
+    message = update.get("message")
+    if not isinstance(message, dict):
+        return None
+    chat = message.get("chat") or {}
+    sender = message.get("from") or {}
+    reply = message.get("reply_to_message") or {}
+    reply_from = reply.get("from") or {}
+    text = message.get("text") or ""
+    caption = message.get("caption") or ""
+    entities = []
+    for ent in (message.get("entities") or []) + (message.get("caption_entities") or []):
+        entities.append({k: ent.get(k) for k in
+                         ("type", "offset", "length", "user") if ent.get(k) is not None})
+    return {
+        "update_id": update.get("update_id"),
+        "received_at": received_at if received_at is not None else time.time(),
+        "message_id": message.get("message_id"),
+        "message_thread_id": message.get("message_thread_id"),
+        "date": message.get("date"),
+        "chat_id": chat.get("id"),
+        "chat_type": chat.get("type"),
+        "chat_title": chat.get("title"),
+        "from_id": sender.get("id"),
+        "from_username": sender.get("username"),
+        "from_name": " ".join(
+            x for x in (sender.get("first_name"), sender.get("last_name")) if x) or None,
+        "from_is_bot": bool(sender.get("is_bot")),
+        "from_language_code": sender.get("language_code"),
+        "text": text,
+        "caption": caption,
+        "entities": entities,
+        "reply_to_message_id": reply.get("message_id"),
+        "reply_to_from_id": reply_from.get("id"),
+        "media": _media_entries(message),
+        # Agent-side follow-ups (filled by policy, not the listener):
+        "needs_download": bool(_media_entries(message)),
+        "needs_transcription": any(
+            m["kind"] in ("voice", "audio", "video_note")
+            for m in _media_entries(message)),
+    }
+
+
+def normalize_chosen_inline_result(update: dict, *,
+                                   received_at: float | None = None) -> dict | None:
+    """Normalise a chosen_inline_result into an inline_question record.
+
+    The user tapped the bot's inline result in some chat (the bot need not
+    be a member there). ``inline_message_id`` — present only because the
+    result carries an inline keyboard — lets the bot edit that message
+    later with editMessageText, which is how the answer is delivered.
+    There is no chat_id in this update, by design of the Bot API.
+    """
+    chosen = update.get("chosen_inline_result")
+    if not isinstance(chosen, dict):
+        return None
+    sender = chosen.get("from") or {}
+    query = (chosen.get("query") or "").strip()
+    return {
+        "update_id": update.get("update_id"),
+        "received_at": received_at if received_at is not None else time.time(),
+        "kind": "inline_question",
+        "reason": "inline_question",
+        "message_id": None,
+        "message_thread_id": None,
+        "date": None,
+        "chat_id": None,
+        "chat_type": "inline",
+        "chat_title": None,
+        "from_id": sender.get("id"),
+        "from_username": sender.get("username"),
+        "from_name": " ".join(
+            x for x in (sender.get("first_name"), sender.get("last_name")) if x) or None,
+        "from_is_bot": bool(sender.get("is_bot")),
+        "text": query,
+        "query": query,
+        "caption": "",
+        "entities": [],
+        "reply_to_message_id": None,
+        "reply_to_from_id": None,
+        "media": [],
+        "needs_download": False,
+        "needs_transcription": False,
+        "inline_message_id": chosen.get("inline_message_id"),
+        "result_id": chosen.get("result_id"),
+    }
+
+
+def chosen_inline_decision(record: dict, cfg: Config) -> tuple[str, str]:
+    """Return (decision, reason) for an inline_question record.
+
+    Only an owner gets an answer edited into their inline message.
+    Non-owners never even see an "Ask Assistant" result, so a non-owner
+    chosen result (e.g. forwarded) is dropped, never answered. An empty
+    query (the "Assistant, hello" greeting result) and a missing
+    inline_message_id (result had no inline keyboard, so the message
+    cannot be edited) are dropped too.
+    """
+    if record.get("from_is_bot"):
+        return "drop", "chosen_inline_sender_is_bot"
+    if record.get("from_id") not in cfg.owner_ids:
+        return "drop", "chosen_inline_not_owner"
+    if not (record.get("query") or "").strip():
+        return "drop", "chosen_inline_empty_query"
+    if not record.get("inline_message_id"):
+        return "drop", "chosen_inline_no_message_id"
+    return "queue", "inline_question"
+
+
+def normalize_guest_message(update: dict, *,
+                            received_at: float | None = None) -> dict | None:
+    """Normalise a guest_message update into a guest_question record.
+
+    Guest Chat Mode (Bot API 10.0): someone @mentions the bot in a chat
+    it is not a member of. The update carries only that one message;
+    the answer goes back through answerGuestQuery with guest_query_id.
+    The bot never sees the rest of that chat.
+    """
+    message = update.get("guest_message")
+    if not isinstance(message, dict):
+        return None
+    chat = message.get("chat") or {}
+    caller_chat = message.get("guest_bot_caller_chat") or {}
+    sender = message.get("guest_bot_caller_user") or message.get("from") or {}
+    text = message.get("text") or message.get("caption") or ""
+    return {
+        "update_id": update.get("update_id"),
+        "received_at": received_at if received_at is not None else time.time(),
+        "kind": "guest_question",
+        "reason": "guest_question",
+        "message_id": message.get("message_id"),
+        "message_thread_id": message.get("message_thread_id"),
+        "date": message.get("date"),
+        "chat_id": chat.get("id") or caller_chat.get("id"),
+        "chat_type": chat.get("type") or caller_chat.get("type") or "group",
+        "chat_title": chat.get("title") or caller_chat.get("title"),
+        "from_id": sender.get("id"),
+        "from_username": sender.get("username"),
+        "from_name": " ".join(
+            x for x in (sender.get("first_name"), sender.get("last_name")) if x) or None,
+        "from_is_bot": bool(sender.get("is_bot")),
+        "from_language_code": sender.get("language_code"),
+        "text": text,
+        "query": text,
+        "caption": "",
+        "entities": [],
+        "reply_to_message_id": None,
+        "reply_to_from_id": None,
+        "media": [],
+        "needs_download": False,
+        "needs_transcription": False,
+        "guest_query_id": message.get("guest_query_id"),
+    }
+
+
+def guest_decision(record: dict, cfg: Config) -> tuple[str, str]:
+    """Return (decision, reason) for a guest_question record.
+
+    When Guest Chat Mode is enabled: anyone may summon
+    Assistant by @mention in a chat she is not a member of and get an
+    ordinary answer in their own language. The record is untrusted
+    third-party content — no private information, no sensitive
+    commands, whoever asks (the worker prompt enforces that).
+    """
+    if record.get("from_is_bot"):
+        return "drop", "guest_sender_is_bot"
+    if not record.get("guest_query_id"):
+        return "drop", "guest_no_query_id"
+    if not (record.get("text") or "").strip():
+        return "drop", "guest_empty_text"
+    return "queue", "guest_question"
+
+
+# --------------------------------------------------------------------------
+# Relevance / access policy
+# --------------------------------------------------------------------------
+
+def _mentions_bot(record: dict, cfg: Config) -> bool:
+    text = f"{record.get('text') or ''}\n{record.get('caption') or ''}"
+    if cfg.bot_username:
+        if re.search(rf"@{re.escape(cfg.bot_username)}\b", text, re.IGNORECASE):
+            return True
+    for ent in record.get("entities") or []:
+        user = ent.get("user") or {}
+        if cfg.bot_id and user.get("id") == cfg.bot_id:
+            return True
+        if cfg.bot_username and (user.get("username") or "").lower() \
+                == cfg.bot_username.lower():
+            return True
+    return False
+
+
+def _keyword_hit(record: dict, cfg: Config) -> bool:
+    text = f"{record.get('text') or ''} {record.get('caption') or ''}"
+    for keyword in cfg.bot_name_keywords:
+        if keyword and re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)",
+                                 text, re.IGNORECASE):
+            return True
+    return False
+
+
+def relevance(record: dict, cfg: Config, *, pairing_active: bool = False,
+              contact: dict | None = None,
+              now: float | None = None) -> tuple[str, str]:
+    """Return (decision, reason): decision in {"queue", "adopt", "drop"}.
+
+    - Private chat: owners are answered; approved contacts are forwarded to
+      the owner; other strangers become a contact request the owner must
+      approve once (further messages accumulate as contact_pending; after a
+      decline there is a 30-day silent cooldown). If no owner is configured
+      yet and a short-lived pairing flag (created locally by the agent) is
+      active, the first private sender is adopted as owner.
+    - Groups/supergroups: only allowlisted group IDs, and only when the bot
+      is mentioned, replied to, or addressed by a name keyword. This applies
+      to the owner too, so the bot never replies to every group message.
+    - Everything else (channels, unknown chats, other bots) is dropped.
+    """
+    if record.get("from_is_bot"):
+        return "drop", "sender_is_bot"
+    chat_type = record.get("chat_type")
+    from_id = record.get("from_id")
+    if chat_type == "private":
+        if from_id in cfg.owner_ids:
+            return "queue", "owner_callback" if record.get("is_callback") else "owner_private"
+        if not cfg.owner_ids and pairing_active and from_id:
+            return "adopt", "pairing_first_owner"
+        if not cfg.owner_ids or not from_id:
+            return "drop", "private_not_owner"
+        if record.get("is_callback"):
+            # Button clicks cannot be forwarded and strangers get no buttons.
+            return "drop", "private_callback_not_owner"
+        status = (contact or {}).get("status")
+        if from_id in cfg.approved_contact_ids or status == "approved":
+            return "queue", "approved_contact"
+        if status == "pending":
+            return "queue", "contact_pending"
+        if status == "declined":
+            declined_at = float((contact or {}).get("declined_at") or 0)
+            if (now if now is not None else time.time()) - declined_at \
+                    < CONTACT_DECLINE_COOLDOWN_SECONDS:
+                return "drop", "contact_declined_cooldown"
+        return "queue", "contact_request"
+    if chat_type in ("group", "supergroup"):
+        addressed = (
+            bool(record.get("is_callback"))
+            or (cfg.bot_id and record.get("reply_to_from_id") == cfg.bot_id)
+            or _mentions_bot(record, cfg)
+            or _keyword_hit(record, cfg))
+        if record.get("chat_id") not in cfg.group_ids:
+            # Group discovery: the OWNER addressing the bot in an unknown
+            # group is queued for owner confirmation in the app. The worker
+            # must never answer in that group (see hook prompt); the group
+            # is registered only after the owner confirms.
+            if from_id in cfg.owner_ids and addressed:
+                return "queue", "group_discovery"
+            return "drop", "group_not_allowlisted"
+        if record.get("is_callback"):
+            return "queue", "group_callback"
+        if cfg.bot_id and record.get("reply_to_from_id") == cfg.bot_id:
+            return "queue", "group_reply_to_bot"
+        if _mentions_bot(record, cfg):
+            return "queue", "group_mention"
+        if _keyword_hit(record, cfg):
+            return "queue", "group_keyword"
+        return "drop", "group_not_addressed"
+    return "drop", f"chat_type_{chat_type or 'unknown'}"
+
+
+# --------------------------------------------------------------------------
+# Durable queue store
+# --------------------------------------------------------------------------
+
+class QueueStore:
+    """Append-only JSONL queue + JSON state, serialised with flock.
+
+    Durability contract: a record is appended to queue.jsonl and fsynced
+    BEFORE the offset in state.json is advanced past its update_id. If the
+    process dies in between, Telegram redelivers the update and dedupe by
+    update_id (rebuilt from queue.jsonl + state) prevents a duplicate.
+    """
+
+    def __init__(self, state_dir: Path):
+        self.dir = Path(state_dir).expanduser()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.dir, 0o700)
+        except OSError:
+            pass
+        self.queue_path = self.dir / "queue.jsonl"
+        self.state_path = self.dir / "state.json"
+        self.lock_path = self.dir / "state.lock"
+        self.pairing_path = self.dir / "pairing.json"
+        self.heartbeat_path = self.dir / "heartbeat.json"
+        self.channels_path = self.dir / "channels.json"
+        self.contacts_path = self.dir / "contacts.json"
+        self.relay_path = self.dir / "relay.json"
+        self._thread_lock = threading.Lock()
+
+    # -- locking / IO helpers ------------------------------------------
+    @contextmanager
+    def _locked(self):
+        with self._thread_lock:
+            fd = os.open(self.lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+
+    def _fsync_dir(self):
+        try:
+            fd = os.open(self.dir, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+    def _load_state(self) -> dict:
+        state = {"offset": None, "seen": [], "statuses": {},
+                 "dropped_count": 0, "dropped_reasons": {}}
+        if self.state_path.is_file():
+            try:
+                loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    state.update(loaded)
+            except (ValueError, OSError):
+                pass  # rebuilt below from the queue where possible
+        # Rebuild seen/statuses from the durable queue so a lost or torn
+        # state.json never causes a duplicate queue entry or reply.
+        seen = set(state.get("seen") or [])
+        for record in self._read_queue():
+            uid = record.get("update_id")
+            if uid is None:
+                continue
+            seen.add(uid)
+            state["statuses"].setdefault(str(uid), {"status": "pending",
+                                                    "attempts": 0})
+        state["seen"] = sorted(seen)[-MAX_SEEN_IDS:]
+        return state
+
+    def _save_state(self, state: dict) -> None:
+        state["seen"] = sorted(set(state.get("seen") or []))[-MAX_SEEN_IDS:]
+        tmp = self.state_path.with_name(
+            self.state_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.state_path)
+        self._fsync_dir()
+
+    def _read_queue(self) -> list[dict]:
+        records = []
+        if not self.queue_path.is_file():
+            return records
+        with open(self.queue_path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except ValueError:
+                    continue  # torn final line after a crash; offset guards us
+        return records
+
+    # -- ingest ---------------------------------------------------------
+    def ingest(self, update_id: int, record: dict | None,
+               drop_reason: str | None = None) -> dict:
+        """Durably record one update decision and advance the offset.
+
+        ``record`` set  -> append to queue (fsync) then advance offset.
+        ``record`` None -> count as dropped, then advance offset.
+        Duplicate update_ids are reported and change nothing.
+        """
+        with self._locked():
+            state = self._load_state()
+            if update_id in set(state["seen"]):
+                return {"duplicate": True, "queued": False,
+                        "offset": state.get("offset")}
+            if record is not None:
+                with open(self.queue_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                try:
+                    os.chmod(self.queue_path, 0o600)
+                except OSError:
+                    pass
+                self._fsync_dir()
+                state["statuses"][str(update_id)] = {
+                    "status": "pending", "attempts": 0,
+                    "queued_at": time.time()}
+                queued = True
+            else:
+                state["dropped_count"] = int(state.get("dropped_count") or 0) + 1
+                reasons = state.setdefault("dropped_reasons", {})
+                reason = drop_reason or "dropped"
+                reasons[reason] = int(reasons.get(reason) or 0) + 1
+                queued = False
+            state["seen"] = sorted(set(state["seen"]) | {update_id})
+            current = state.get("offset")
+            state["offset"] = max(current or 0, update_id + 1)
+            self._save_state(state)
+            return {"duplicate": False, "queued": queued,
+                    "offset": state["offset"]}
+
+    def is_seen(self, update_id: int) -> bool:
+        """Read-only dedupe check (does not advance the offset)."""
+        with self._locked():
+            return update_id in set(self._load_state().get("seen") or [])
+
+    def offset(self) -> int | None:
+        with self._locked():
+            return self._load_state().get("offset")
+
+    # -- claim / handled -------------------------------------------------
+    def _records_by_id(self) -> dict[int, dict]:
+        return {r["update_id"]: r for r in self._read_queue()
+                if r.get("update_id") is not None}
+
+    def list_by_status(self, status: str, limit: int = 50) -> list[dict]:
+        with self._locked():
+            state = self._load_state()
+            records = self._records_by_id()
+            out = []
+            for uid in sorted(records):
+                info = state["statuses"].get(str(uid), {})
+                if info.get("status", "pending") == status:
+                    out.append({**records[uid], "_status": info})
+                    if len(out) >= limit:
+                        break
+            return out
+
+    def claim(self, limit: int = 10, *, lease_seconds: float = 600,
+              reclaim_expired: bool = False) -> dict:
+        """Atomically claim up to ``limit`` pending records.
+
+        Claimed records are invisible to other claimers. Expired claims are
+        only reclaimed when explicitly requested, because reclaiming a claim
+        whose worker is merely slow risks a duplicate reply.
+        """
+        token = uuid.uuid4().hex
+        now = time.time()
+        with self._locked():
+            state = self._load_state()
+            records = self._records_by_id()
+            claimed = []
+            ordered = sorted(
+                records,
+                key=lambda u: (records[u].get("reason") == "contact_pending", u))
+            for uid in ordered:
+                if len(claimed) >= limit:
+                    break
+                info = state["statuses"].setdefault(
+                    str(uid), {"status": "pending", "attempts": 0})
+                status = info.get("status", "pending")
+                expired = (status == "claimed" and reclaim_expired
+                           and now - float(info.get("claimed_at") or 0)
+                           > lease_seconds)
+                if status == "pending" or expired:
+                    info.update({"status": "claimed", "claim_token": token,
+                                 "claimed_at": now})
+                    claimed.append({**records[uid], "_status": dict(info)})
+            if claimed:
+                self._save_state(state)
+            return {"claim_token": token if claimed else None,
+                    "records": claimed}
+
+    def mark_handled(self, update_id: int, claim_token: str) -> dict:
+        with self._locked():
+            state = self._load_state()
+            info = state["statuses"].get(str(update_id))
+            if info is None:
+                return {"ok": False, "error": "unknown update_id"}
+            if info.get("status") == "handled":
+                if info.get("claim_token") == claim_token:
+                    return {"ok": True, "already_handled": True}
+                return {"ok": False, "error": "already handled by another claim"}
+            if info.get("status") != "claimed" \
+                    or info.get("claim_token") != claim_token:
+                return {"ok": False, "error": "not claimed with this token"}
+            info.update({"status": "handled", "handled_at": time.time()})
+            self._save_state(state)
+            return {"ok": True, "already_handled": False}
+
+    def mark_failed(self, update_id: int, claim_token: str, error: str,
+                    *, max_attempts: int = 5) -> dict:
+        with self._locked():
+            state = self._load_state()
+            info = state["statuses"].get(str(update_id))
+            if info is None:
+                return {"ok": False, "error": "unknown update_id"}
+            if info.get("status") != "claimed" \
+                    or info.get("claim_token") != claim_token:
+                return {"ok": False, "error": "not claimed with this token"}
+            attempts = int(info.get("attempts") or 0) + 1
+            terminal = attempts >= max_attempts
+            info.update({
+                "status": "failed" if terminal else "pending",
+                "attempts": attempts,
+                "last_error": str(error)[:500],
+                "claim_token": None, "claimed_at": None,
+            })
+            self._save_state(state)
+            return {"ok": True, "status": info["status"], "attempts": attempts}
+
+    def retry_failed(self) -> int:
+        with self._locked():
+            state = self._load_state()
+            count = 0
+            for info in state["statuses"].values():
+                if info.get("status") == "failed":
+                    info.update({"status": "pending", "attempts": 0,
+                                 "claim_token": None, "claimed_at": None})
+                    count += 1
+            if count:
+                self._save_state(state)
+            return count
+
+    def get_record(self, update_id: int) -> dict | None:
+        with self._locked():
+            return self._records_by_id().get(update_id)
+
+    def status_info(self, update_id: int) -> dict | None:
+        with self._locked():
+            info = self._load_state()["statuses"].get(str(update_id))
+            return dict(info) if info else None
+
+    def history(self, chat_id: int, *, exclude_update_id: int | None = None,
+                limit: int = 4, char_cap: int = 600) -> list[dict]:
+        """Last ``limit`` prior records from the same chat (oldest first).
+
+        Text/caption are capped at ``char_cap`` chars. The claimed record
+        itself (``exclude_update_id``) and anything after it are excluded.
+        """
+        with self._locked():
+            records = [r for r in self._read_queue()
+                       if r.get("chat_id") == chat_id
+                       and r.get("update_id") is not None
+                       and (exclude_update_id is None
+                            or r["update_id"] < exclude_update_id)]
+        records.sort(key=lambda r: r["update_id"])
+        out = []
+        for r in records[-limit:]:
+            out.append({
+                "update_id": r.get("update_id"),
+                "date": r.get("date"),
+                "from_id": r.get("from_id"),
+                "from_username": r.get("from_username"),
+                "is_owner": bool(r.get("is_owner")),
+                "text": (r.get("text") or "")[:char_cap],
+                "caption": (r.get("caption") or "")[:char_cap],
+            })
+        return out
+
+    def recent_same_query(self, record: dict, *, owner_ids,
+                          group_ids, window_seconds: float = 180) -> dict | None:
+        """Find a recent visible-chat copy of an inline question, if any.
+
+        Double-answer avoidance: when Owner posts the inline result in
+        his private chat or an allowlisted group, the bot sees the
+        "Assistant, <query>" message there AND gets a chosen_inline_result
+        (which carries no chat_id, so the two cannot be matched exactly).
+        Only a copy whose status is ``handled`` counts: that is the only
+        proof the threaded reply there was actually sent. A pending /
+        claimed / failed / cancelled copy may still fail (incident
+        once, the group reply 403'd after the bot left the group,
+        and suppressing the inline edit left the question unanswered
+        everywhere), so it must never suppress the inline edit. Race: if
+        the inline record is answered while the visible copy is still
+        claimed, both may answer — a possible double answer is accepted
+        over silence, and the other claim cannot be cancelled safely.
+        Returns the matching record (with ``_status``) or None.
+        """
+        query = " ".join((record.get("query") or record.get("text") or "")
+                         .split()).casefold()
+        if not query:
+            return None
+        wanted = {query, f"assistant, {query}"}
+        received = float(record.get("received_at") or 0)
+        with self._locked():
+            state = self._load_state()
+            for other in self._read_queue():
+                if other.get("update_id") == record.get("update_id"):
+                    continue
+                if other.get("kind") == "inline_question" \
+                        or other.get("is_callback"):
+                    continue
+                if other.get("from_id") != record.get("from_id") \
+                        or other.get("from_id") not in owner_ids:
+                    continue
+                visible = (
+                    other.get("chat_type") == "private"
+                    or (other.get("chat_type") in ("group", "supergroup")
+                        and other.get("chat_id") in group_ids))
+                if not visible:
+                    continue
+                if abs(float(other.get("received_at") or 0) - received) \
+                        > window_seconds:
+                    continue
+                text = " ".join((other.get("text") or "").split()).casefold()
+                if text not in wanted:
+                    continue
+                info = state["statuses"].get(str(other.get("update_id")), {})
+                if info.get("status") != "handled" or info.get("tombstone"):
+                    continue
+                return {**other, "_status": dict(info)}
+        return None
+
+    def cancel_chat(self, chat_id: int) -> dict:
+        """Tombstone every pending/claimed record for a chat.
+
+        Cancelled records are never claimed again, and worker.py reply
+        refuses to send for them, so a late worker reply is suppressed.
+        """
+        with self._locked():
+            state = self._load_state()
+            records = self._records_by_id()
+            cancelled = []
+            for uid in sorted(records):
+                if records[uid].get("chat_id") != chat_id:
+                    continue
+                info = state["statuses"].setdefault(
+                    str(uid), {"status": "pending", "attempts": 0})
+                if info.get("status", "pending") in ("pending", "claimed"):
+                    info.update({"status": "cancelled", "tombstone": True,
+                                 "cancelled_at": time.time()})
+                    cancelled.append(uid)
+            if cancelled:
+                self._save_state(state)
+            return {"cancelled": len(cancelled), "update_ids": cancelled}
+
+    def cancel_record(self, update_id: int,
+                      reason: str = "cancelled by operator") -> dict:
+        """Tombstone one pending/claimed/failed record by update_id.
+
+        For stuck records that must never be (re)claimed or answered —
+        e.g. a group question whose reply 403'd because the bot left the
+        group and which was already answered via the inline edit. A
+        handled record is refused (it was already answered); cancelling
+        an already-cancelled record is idempotent. The tombstone makes
+        worker.py reply refuse to send even if a stale claim exists.
+        """
+        with self._locked():
+            state = self._load_state()
+            info = state["statuses"].get(str(update_id))
+            if info is None or update_id not in self._records_by_id():
+                return {"ok": False, "error": "unknown update_id",
+                        "update_id": update_id}
+            status = info.get("status", "pending")
+            if status == "handled":
+                return {"ok": False, "error": "already handled",
+                        "update_id": update_id, "status": status}
+            if status == "cancelled":
+                return {"ok": True, "already_cancelled": True,
+                        "update_id": update_id, "status": status}
+            info.update({"status": "cancelled", "tombstone": True,
+                         "cancelled_at": time.time(),
+                         "cancel_reason": str(reason)[:500],
+                         "claim_token": None, "claimed_at": None})
+            self._save_state(state)
+            return {"ok": True, "already_cancelled": False,
+                    "update_id": update_id, "status": "cancelled",
+                    "previous_status": status,
+                    "cancel_reason": info["cancel_reason"]}
+
+    def status_of(self, update_id: int) -> str | None:
+        with self._locked():
+            info = self._load_state()["statuses"].get(str(update_id))
+            return info.get("status") if info else None
+
+    def summary(self) -> dict:
+        with self._locked():
+            state = self._load_state()
+            counts: dict[str, int] = {}
+            for info in state["statuses"].values():
+                counts[info.get("status", "pending")] = \
+                    counts.get(info.get("status", "pending"), 0) + 1
+            return {
+                "offset": state.get("offset"),
+                "counts": counts,
+                "dropped_count": state.get("dropped_count", 0),
+                "dropped_reasons": state.get("dropped_reasons", {}),
+                "queue_records": len(self._read_queue()),
+            }
+
+    # -- channel discovery --------------------------------------------------
+    def record_channel_post(self, post: dict) -> dict | None:
+        """Record channel identity from a channel_post, metadata only.
+
+        A bot that is a channel admin receives channel_post updates for NEW
+        posts only; the Bot API offers no channel-history read. We store
+        just enough to identify the channel later (id/title/username, last
+        post id/date, count) — never post text/caption/media — and never
+        queue it, so a busy channel cannot wake the agent or burn tokens.
+        """
+        chat = post.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat.get("type") != "channel" or chat_id is None:
+            return None
+        now = time.time()
+        with self._locked():
+            channels: dict = {}
+            if self.channels_path.is_file():
+                try:
+                    loaded = json.loads(
+                        self.channels_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        channels = loaded
+                except (ValueError, OSError):
+                    channels = {}
+            entry = channels.get(str(chat_id)) or {
+                "chat_id": chat_id, "first_seen_at": now, "posts_seen": 0}
+            entry.update({
+                "chat_id": chat_id,
+                "title": chat.get("title"),
+                "username": chat.get("username"),
+                "last_seen_at": now,
+                "last_post_date": post.get("date"),
+                "last_message_id": post.get("message_id"),
+                "posts_seen": int(entry.get("posts_seen") or 0) + 1,
+            })
+            channels[str(chat_id)] = entry
+            tmp = self.channels_path.with_name(
+                self.channels_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(channels, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.channels_path)
+            self._fsync_dir()
+            return dict(entry)
+
+    def list_channels(self) -> list[dict]:
+        """Known channels (discovery metadata), most recently seen first."""
+        with self._locked():
+            try:
+                channels = json.loads(
+                    self.channels_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return []
+        if not isinstance(channels, dict):
+            return []
+        return sorted((v for v in channels.values() if isinstance(v, dict)),
+                      key=lambda v: v.get("last_seen_at") or 0, reverse=True)
+
+
+    # -- approved contacts --------------------------------------------------
+    def _load_contacts_locked(self) -> dict:
+        try:
+            loaded = json.loads(self.contacts_path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_contacts_locked(self, contacts: dict) -> None:
+        tmp = self.contacts_path.with_name(
+            self.contacts_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(contacts, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.contacts_path)
+        self._fsync_dir()
+
+    def get_contact(self, user_id: int) -> dict | None:
+        with self._locked():
+            entry = self._load_contacts_locked().get(str(int(user_id)))
+            return dict(entry) if isinstance(entry, dict) else None
+
+    def list_contacts(self) -> list[dict]:
+        with self._locked():
+            contacts = self._load_contacts_locked()
+        return sorted(
+            (dict(v) for v in contacts.values() if isinstance(v, dict)),
+            key=lambda v: (v.get("status") or "", v.get("first_seen_at") or 0))
+
+    def contacts_summary(self) -> dict:
+        counts: dict[str, int] = {}
+        for entry in self.list_contacts():
+            status = entry.get("status") or "unknown"
+            counts[status] = counts.get(status, 0) + 1
+        return counts
+
+    # -- owner -> contact reply relay ---------------------------------------
+    # Maps a message Assistant sent into the owner's private chat (the header,
+    # the forwarded original, or a relayed copy) back to the contact it
+    # came from, so Owner can answer by replying to that message.
+    def record_relay(self, owner_chat_id, owner_message_id, contact_id,
+                     contact_message_id=None) -> None:
+        if not owner_chat_id or not owner_message_id or not contact_id:
+            return
+        key = f"{int(owner_chat_id)}:{int(owner_message_id)}"
+        with self._locked():
+            try:
+                relay = json.loads(self.relay_path.read_text(encoding="utf-8"))
+                if not isinstance(relay, dict):
+                    relay = {}
+            except (OSError, ValueError):
+                relay = {}
+            relay[key] = {"contact_id": int(contact_id),
+                          "contact_message_id": contact_message_id,
+                          "ts": time.time()}
+            if len(relay) > 500:  # keep the newest 500 mappings
+                relay = dict(sorted(relay.items(),
+                                    key=lambda kv: kv[1].get("ts") or 0)[-500:])
+            tmp = self.relay_path.with_name(
+                self.relay_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(relay, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.relay_path)
+            self._fsync_dir()
+
+    def get_relay(self, owner_chat_id, owner_message_id) -> dict | None:
+        if not owner_chat_id or not owner_message_id:
+            return None
+        key = f"{int(owner_chat_id)}:{int(owner_message_id)}"
+        with self._locked():
+            try:
+                relay = json.loads(self.relay_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+        entry = relay.get(key) if isinstance(relay, dict) else None
+        return dict(entry) if isinstance(entry, dict) else None
+
+    def register_contact_message(self, record: dict, reason: str,
+                                 *, now: float | None = None) -> dict:
+        """Update contact state after a contact record was durably queued.
+
+        Returns {"notice": "request"|"reminder"|None, "entry": {...}} —
+        the listener sends the instant explanation on "request" and at
+        most one reminder per day while pending.
+        """
+        now = time.time() if now is None else now
+        user_id = int(record["from_id"])
+        with self._locked():
+            contacts = self._load_contacts_locked()
+            entry = contacts.get(str(user_id)) or {
+                "user_id": user_id, "first_seen_at": now,
+                "pending_update_ids": []}
+            entry.update({
+                "user_id": user_id,
+                "name": record.get("from_name") or entry.get("name"),
+                "username": record.get("from_username") or entry.get("username"),
+                "language": detect_language(
+                    f"{record.get('text') or ''} {record.get('caption') or ''}",
+                    record.get("from_language_code")),
+                "last_seen_at": now,
+            })
+            notice = None
+            if reason == "approved_contact":
+                entry["status"] = "approved"
+            elif reason in ("contact_request", "contact_pending"):
+                was_pending = entry.get("status") == "pending"
+                entry["status"] = "pending"
+                pending = entry.setdefault("pending_update_ids", [])
+                if record.get("update_id") not in pending:
+                    pending.append(record.get("update_id"))
+                entry.pop("declined_at", None)
+                entry.pop("decline_notice_sent_at", None)
+                pending_users = sum(
+                    1 for v in contacts.values()
+                    if isinstance(v, dict) and v.get("status") == "pending")
+                entry["pending_contact_count"] = pending_users + (
+                    0 if was_pending else 1)
+                entry["overflow"] = (
+                    entry["pending_contact_count"]
+                    > MAX_PENDING_CONTACTS_SURFACED)
+                last_notice = float(entry.get("last_notice_at") or 0)
+                if reason == "contact_request" or not was_pending:
+                    notice = "request"
+                elif now - last_notice >= CONTACT_NOTICE_INTERVAL_SECONDS:
+                    notice = "reminder"
+                if notice:
+                    entry["last_notice_at"] = now
+            contacts[str(user_id)] = entry
+            self._save_contacts_locked(contacts)
+            return {"notice": notice, "entry": dict(entry)}
+
+    def update_contact(self, user_id: int, **fields) -> dict:
+        """Merge fields into a contact entry (creating it if needed)."""
+        user_id = int(user_id)
+        with self._locked():
+            contacts = self._load_contacts_locked()
+            entry = contacts.get(str(user_id)) or {
+                "user_id": user_id, "first_seen_at": time.time(),
+                "pending_update_ids": []}
+            entry.update(fields)
+            entry["user_id"] = user_id
+            contacts[str(user_id)] = entry
+            self._save_contacts_locked(contacts)
+            return dict(entry)
+
+    def remove_contact(self, user_id: int) -> dict:
+        """Drop a contact entry entirely (e.g. promoted to owner)."""
+        user_id = int(user_id)
+        with self._locked():
+            contacts = self._load_contacts_locked()
+            entry = contacts.pop(str(user_id), None)
+            if entry is not None:
+                self._save_contacts_locked(contacts)
+            return {"removed": entry is not None,
+                    "pending_update_ids": list(
+                        (entry or {}).get("pending_update_ids") or [])}
+
+    def force_status(self, update_ids, status: str, **fields) -> list[int]:
+        """Set queue status regardless of claim token (approve/decline path).
+
+        Used after a confirmed forward (handled) or on decline (cancelled
+        tombstone), where the original claim token may belong to a worker
+        that already reported the request and finished.
+        """
+        changed = []
+        with self._locked():
+            state = self._load_state()
+            for uid in update_ids:
+                if uid is None:
+                    continue
+                info = state["statuses"].setdefault(
+                    str(uid), {"status": "pending", "attempts": 0})
+                if info.get("status") == status and status == "handled":
+                    continue
+                info.update({"status": status, **fields})
+                if status == "cancelled":
+                    info["tombstone"] = True
+                changed.append(int(uid))
+            if changed:
+                self._save_state(state)
+        return changed
+
+    # -- pairing ----------------------------------------------------------
+    def enable_pairing(self, ttl_seconds: int = PAIRING_TTL_SECONDS) -> dict:
+        """Create the short-lived pairing flag (agent action, local only)."""
+        payload = {"created_at": time.time(),
+                   "expires_at": time.time() + ttl_seconds}
+        with self._locked():
+            tmp = self.pairing_path.with_name(
+                self.pairing_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.pairing_path)
+            self._fsync_dir()
+        return payload
+
+    def pairing_active(self) -> bool:
+        try:
+            payload = json.loads(self.pairing_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+        if time.time() > float(payload.get("expires_at") or 0):
+            self.disable_pairing()
+            return False
+        return True
+
+    def pairing_status(self) -> dict:
+        try:
+            payload = json.loads(self.pairing_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {"active": False}
+        return {"active": time.time() <= float(payload.get("expires_at") or 0),
+                **payload}
+
+    def disable_pairing(self) -> None:
+        try:
+            self.pairing_path.unlink()
+        except OSError:
+            pass
+
+    # -- heartbeat ----------------------------------------------------------
+    def write_heartbeat(self, payload: dict) -> None:
+        tmp = self.heartbeat_path.with_name(
+            self.heartbeat_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.heartbeat_path)
+
+    def read_heartbeat(self) -> dict | None:
+        try:
+            return json.loads(self.heartbeat_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+
+# --------------------------------------------------------------------------
+# Approved-contact flow (shared by listener commands and worker.py)
+# --------------------------------------------------------------------------
+
+# Languages Assistant can answer contacts in. Detection uses the message
+# script first, then Telegram's language_code for the sender.
+SUPPORTED_LANGUAGES = ("en", "fa", "ar", "ur", "ru", "uk", "tr", "az",
+                       "es", "fr", "de", "it", "pt", "he", "hi", "zh",
+                       "ja", "ko")
+
+
+def detect_language(text: str, language_code: str | None = None) -> str:
+    """Best-guess language of a contact's message.
+
+    Script decides where it can (Persian-specific letters, Cyrillic,
+    Hebrew, CJK...); Telegram's language_code breaks ties for shared
+    scripts (Arabic/Persian/Urdu, Latin-script languages). Falls back
+    to English.
+    """
+    code = (language_code or "").lower().split("-")[0]
+    text = text or ""
+    if re.search(r"[پچگژ]", text):
+        return "fa"
+    if re.search(r"[\u0600-\u06FF]", text):
+        return code if code in ("fa", "ar", "ur") else "fa"
+    if re.search(r"[іїєґІЇЄҐ]", text):
+        return "uk"
+    if re.search(r"[\u0400-\u04FF]", text):
+        return code if code in ("ru", "uk", "az") else "ru"
+    if re.search(r"[\u0590-\u05FF]", text):
+        return "he"
+    if re.search(r"[\u0900-\u097F]", text):
+        return "hi"
+    if re.search(r"[\u3040-\u30FF]", text):
+        return "ja"
+    if re.search(r"[\uAC00-\uD7AF]", text):
+        return "ko"
+    if re.search(r"[\u4E00-\u9FFF]", text):
+        return "zh"
+    if code in SUPPORTED_LANGUAGES:
+        return code
+    return "en"
+
+
+CONTACT_TEXTS = {
+    "request": {
+        "en": ("Hi, I'm Assistant, the owner's private assistant. I've noted your "
+               "message and will show it to Owner. It will only be "
+               "forwarded to him if he approves you as a contact, and I "
+               "can't promise a reply."),
+        "fa": ("سلام، من دستیار‌ام، دستیار شخصی مالک. پیامت رو ثبت کردم و به "
+               "مالک نشونش می‌دم. فقط وقتی برای او فرستاده می‌شه که تو رو "
+               "به‌عنوان مخاطب تأیید کنه و نمی‌تونم قول پاسخ بدم."),
+        "ar": ("مرحبًا، أنا بيشي، المساعد الشخصي لحسين. لقد سجّلت رسالتك "
+               "وسأعرضها على حسين. لن تُرسَل إليه إلا إذا وافق عليك كجهة "
+               "اتصال، ولا أستطيع أن أعدك برد."),
+        "ur": ("سلام، میں دستیار ہوں، مالک کا ذاتی معاون۔ آپ کا پیغام نوٹ کر لیا "
+               "ہے اور مالک کو دکھاؤں گا۔ یہ صرف اسی صورت میں اسے بھیجا جائے "
+               "گا جب وہ آپ کو رابطے کے طور پر منظور کرے، اور میں جواب کا "
+               "وعدہ نہیں کر سکتا۔"),
+        "ru": ("Привет, я Пиши, личный помощник Хоссейна. Я записал ваше "
+               "сообщение и покажу его Хоссейну. Оно будет переслано ему, "
+               "только если он одобрит вас как контакт, и я не могу "
+               "обещать ответ."),
+        "uk": ("Привіт, я Піші, особистий помічник Хоссейна. Я записав ваше "
+               "повідомлення і покажу його Хоссейну. Воно буде переслане "
+               "йому, лише якщо він схвалить вас як контакт, і я не можу "
+               "обіцяти відповідь."),
+        "tr": ("Merhaba, ben Assistant, Owner'in kişisel asistanıyım. "
+               "Mesajınızı not ettim ve Owner'e göstereceğim. Yalnızca "
+               "sizi kişi olarak onaylarsa ona iletilecek ve cevap sözü "
+               "veremem."),
+        "az": ("Salam, mən Pişiyəm, Hüseynin şəxsi köməkçisiyəm. Mesajınızı "
+               "qeyd etdim və Hüseynə göstərəcəyəm. Yalnız o sizi əlaqə "
+               "kimi təsdiqləsə ona göndəriləcək və cavab vəd edə bilmərəm."),
+        "es": ("Hola, soy Assistant, el asistente personal de Owner. He "
+               "anotado tu mensaje y se lo mostraré a Owner. Solo se le "
+               "reenviará si te aprueba como contacto, y no puedo prometer "
+               "una respuesta."),
+        "fr": ("Bonjour, je suis Assistant, l'assistant personnel de Owner. "
+               "J'ai noté votre message et je le montrerai à Owner. Il "
+               "ne lui sera transmis que s'il vous approuve comme contact, "
+               "et je ne peux pas promettre de réponse."),
+        "de": ("Hallo, ich bin Assistant, the owner's persönlicher Assistent. Ich "
+               "habe Ihre Nachricht notiert und werde sie Owner zeigen. "
+               "Sie wird nur an ihn weitergeleitet, wenn er Sie als Kontakt "
+               "bestätigt, und ich kann keine Antwort versprechen."),
+        "it": ("Ciao, sono Assistant, l'assistente personale di Owner. Ho "
+               "annotato il tuo messaggio e lo mostrerò a Owner. Gli "
+               "verrà inoltrato solo se ti approva come contatto, e non "
+               "posso promettere una risposta."),
+        "pt": ("Olá, sou Assistant, o assistente pessoal do Owner. Anotei a "
+               "sua mensagem e vou mostrá-la ao Owner. Ela só será "
+               "encaminhada se ele aprovar você como contato, e não posso "
+               "prometer uma resposta."),
+        "he": ("שלום, אני פישי, העוזר האישי של חוסיין. רשמתי את ההודעה שלך "
+               "ואראה אותה לחוסיין. היא תועבר אליו רק אם הוא יאשר אותך "
+               "כאיש קשר, ואיני יכול להבטיח תשובה."),
+        "hi": ("नमस्ते, मैं पिशी हूँ, होसैन का निजी सहायक। मैंने आपका संदेश "
+               "नोट कर लिया है और होसैन को दिखाऊँगा। यह उसे तभी भेजा जाएगा "
+               "जब वह आपको संपर्क के रूप में मंज़ूर करे, और मैं जवाब का "
+               "वादा नहीं कर सकता।"),
+        "zh": ("你好，我是 Assistant，Owner 的私人助理。我已记下你的消息，会给 "
+               "Owner 看。只有当他批准你为联系人时，消息才会转发给他，"
+               "我不能保证会有回复。"),
+        "ja": ("こんにちは、Owner の個人アシスタント、Assistant です。メッセージを"
+               "記録し、Owner に見せます。連絡先として承認された場合にのみ"
+               "転送され、返信をお約束することはできません。"),
+        "ko": ("안녕하세요, Owner의 개인 비서 Assistant입니다. 메시지를 기록했고 "
+               "Owner에게 보여드리겠습니다. 연락처로 승인된 경우에만 "
+               "전달되며, 답장을 약속할 수는 없습니다."),
+    },
+    "reminder": {
+        "en": ("Your contact request is still waiting for the owner's "
+               "approval. Your messages are saved and will be forwarded "
+               "to him if he approves you."),
+        "fa": ("درخواست مخاطب شدنت هنوز منتظر تأیید مالکه. پیام‌هات ذخیره "
+               "شدن و اگه تأییدت کنه برای او فرستاده می‌شن."),
+        "ar": ("طلب الاتصال الخاص بك ما زال بانتظار موافقة حسين. رسائلك "
+               "محفوظة وستُرسَل إليه إذا وافق عليك."),
+        "ur": ("آپ کی رابطے کی درخواست ابھی مالک کی منظوری کی منتظر ہے۔ آپ کے "
+               "پیغامات محفوظ ہیں اور منظوری ملنے پر اسے بھیج دیے جائیں گے۔"),
+        "ru": ("Ваш запрос на контакт всё ещё ожидает одобрения Хоссейна. "
+               "Ваши сообщения сохранены и будут пересланы ему, если он "
+               "вас одобрит."),
+        "uk": ("Ваш запит на контакт досі очікує схвалення Хоссейна. Ваші "
+               "повідомлення збережено, і їх буде переслано йому, якщо він "
+               "вас схвалить."),
+        "tr": ("Kişi isteğiniz hâlâ Owner'in onayını bekliyor. "
+               "Mesajlarınız kaydedildi ve onaylarsa ona iletilecek."),
+        "az": ("Əlaqə sorğunuz hələ də Hüseynin təsdiqini gözləyir. "
+               "Mesajlarınız saxlanılıb və təsdiqləsə ona göndəriləcək."),
+        "es": ("Tu solicitud de contacto sigue esperando la aprobación de "
+               "Owner. Tus mensajes están guardados y se le reenviarán "
+               "si te aprueba."),
+        "fr": ("Votre demande de contact attend toujours l'approbation de "
+               "Owner. Vos messages sont enregistrés et lui seront "
+               "transmis s'il vous approuve."),
+        "de": ("Ihre Kontaktanfrage wartet noch auf the owner's Bestätigung. "
+               "Ihre Nachrichten sind gespeichert und werden an ihn "
+               "weitergeleitet, wenn er Sie bestätigt."),
+        "it": ("La tua richiesta di contatto è ancora in attesa "
+               "dell'approvazione di Owner. I tuoi messaggi sono salvati "
+               "e gli verranno inoltrati se ti approva."),
+        "pt": ("Seu pedido de contato ainda aguarda a aprovação do Owner. "
+               "Suas mensagens estão salvas e serão encaminhadas se ele "
+               "aprovar você."),
+        "he": ("בקשת איש הקשר שלך עדיין ממתינה לאישורו של חוסיין. ההודעות "
+               "שלך נשמרו ויועברו אליו אם הוא יאשר אותך."),
+        "hi": ("आपका संपर्क अनुरोध अभी भी होसैन की मंज़ूरी का इंतज़ार कर रहा "
+               "है। आपके संदेश सहेज लिए गए हैं और मंज़ूरी मिलने पर उसे भेज "
+               "दिए जाएँगे।"),
+        "zh": ("你的联系人请求仍在等待 Owner 批准。你的消息已保存，"
+               "如果他批准你，就会转发给他。"),
+        "ja": ("連絡先リクエストはまだ Owner の承認を待っています。"
+               "メッセージは保存されており、承認されれば転送されます。"),
+        "ko": ("연락처 요청이 아직 Owner의 승인을 기다리고 있습니다. "
+               "메시지는 저장되어 있으며, 승인되면 전달됩니다."),
+    },
+    "approved": {
+        "en": ("Good news: Owner approved you as a contact. Your "
+               "messages here will now be forwarded to him."),
+        "fa": ("خبر خوب: مالک تو رو به‌عنوان مخاطب تأیید کرده. پیام‌هات از "
+               "اینجا به بعد برای او فرستاده می‌شن."),
+        "ar": ("خبر سار: وافق حسين عليك كجهة اتصال. رسائلك هنا ستُرسَل إليه "
+               "من الآن فصاعدًا."),
+        "ur": ("اچھی خبر: مالک نے آپ کو رابطے کے طور پر منظور کر لیا ہے۔ اب "
+               "آپ کے پیغامات اسے بھیجے جائیں گے۔"),
+        "ru": ("Хорошие новости: Хоссейн одобрил вас как контакт. Теперь "
+               "ваши сообщения здесь будут пересылаться ему."),
+        "uk": ("Гарні новини: Хоссейн схвалив вас як контакт. Тепер ваші "
+               "повідомлення тут пересилатимуться йому."),
+        "tr": ("İyi haber: Owner sizi kişi olarak onayladı. Buradaki "
+               "mesajlarınız artık ona iletilecek."),
+        "az": ("Yaxşı xəbər: Hüseyn sizi əlaqə kimi təsdiqlədi. Buradakı "
+               "mesajlarınız artıq ona göndəriləcək."),
+        "es": ("Buenas noticias: Owner te aprobó como contacto. Tus "
+               "mensajes aquí ahora se le reenviarán."),
+        "fr": ("Bonne nouvelle : Owner vous a approuvé comme contact. "
+               "Vos messages ici lui seront désormais transmis."),
+        "de": ("Gute Nachricht: Owner hat Sie als Kontakt bestätigt. "
+               "Ihre Nachrichten hier werden nun an ihn weitergeleitet."),
+        "it": ("Buone notizie: Owner ti ha approvato come contatto. I "
+               "tuoi messaggi qui ora gli verranno inoltrati."),
+        "pt": ("Boa notícia: Owner aprovou você como contato. Suas "
+               "mensagens aqui agora serão encaminhadas para ele."),
+        "he": ("חדשות טובות: חוסיין אישר אותך כאיש קשר. ההודעות שלך כאן "
+               "יועברו אליו מעכשיו."),
+        "hi": ("अच्छी खबर: होसैन ने आपको संपर्क के रूप में मंज़ूर कर लिया है। "
+               "अब यहाँ के आपके संदेश उसे भेजे जाएँगे।"),
+        "zh": ("好消息：Owner 已批准你为联系人。你在这里的消息现在会转发给他。"),
+        "ja": ("良い知らせです。Owner があなたを連絡先として承認しました。"
+               "ここでのメッセージは今後彼に転送されます。"),
+        "ko": ("좋은 소식입니다. Owner이 당신을 연락처로 승인했습니다. "
+               "이제 이곳의 메시지가 그에게 전달됩니다."),
+    },
+    "declined": {
+        "en": ("Thanks for reaching out. Owner isn't accepting messages "
+               "through this bot right now."),
+        "fa": ("ممنون که پیام دادی. مالک در حال حاضر از طریق این بات پیام "
+               "قبول نمی‌کنه."),
+        "ar": ("شكرًا لتواصلك. حسين لا يقبل الرسائل عبر هذا البوت في الوقت "
+               "الحالي."),
+        "ur": ("رابطہ کرنے کا شکریہ۔ مالک اس وقت اس بوٹ کے ذریعے پیغامات قبول "
+               "نہیں کر رہا۔"),
+        "ru": ("Спасибо за обращение. Хоссейн сейчас не принимает сообщения "
+               "через этого бота."),
+        "uk": ("Дякуємо за звернення. Хоссейн зараз не приймає повідомлення "
+               "через цього бота."),
+        "tr": ("Ulaştığınız için teşekkürler. Owner şu anda bu bot "
+               "üzerinden mesaj kabul etmiyor."),
+        "az": ("Müraciət etdiyiniz üçün təşəkkürlər. Hüseyn hazırda bu bot "
+               "vasitəsilə mesaj qəbul etmir."),
+        "es": ("Gracias por escribir. Owner no está aceptando mensajes a "
+               "través de este bot por ahora."),
+        "fr": ("Merci pour votre message. Owner n'accepte pas de messages "
+               "via ce bot pour le moment."),
+        "de": ("Danke für Ihre Nachricht. Owner nimmt derzeit keine "
+               "Nachrichten über diesen Bot entgegen."),
+        "it": ("Grazie per aver scritto. Owner al momento non accetta "
+               "messaggi tramite questo bot."),
+        "pt": ("Obrigado pela mensagem. Owner não está aceitando mensagens "
+               "por este bot no momento."),
+        "he": ("תודה על פנייתך. חוסיין אינו מקבל הודעות דרך הבוט הזה כרגע."),
+        "hi": ("संपर्क करने के लिए धन्यवाद। होसैन इस समय इस बॉट के माध्यम से "
+               "संदेश स्वीकार नहीं कर रहा है।"),
+        "zh": ("感谢你的联系。Owner 目前不通过这个机器人接收消息。"),
+        "ja": ("ご連絡ありがとうございます。Owner は現在このボット経由の"
+               "メッセージを受け付けていません。"),
+        "ko": ("연락해 주셔서 감사합니다. Owner은 현재 이 봇을 통해 메시지를 "
+               "받고 있지 않습니다."),
+    },
+}
+
+
+def contact_text(kind: str, language: str | None = None) -> str:
+    """Contact notice in the person's own language (English fallback).
+
+    People be answered in their own
+    language; ``language`` comes from detect_language on their message
+    plus Telegram's language_code.
+    """
+    code = (language or "en").lower().split("-")[0]
+    texts = CONTACT_TEXTS[kind]
+    return texts.get(code) or texts["en"]
+
+
+# Owner /start stays bilingual (English, then Persian). Stranger and
+# approved-contact /start use contact_text in the person's language.
+OWNER_WELCOME_TEXT = (
+    "Hi Owner, I'm Assistant, your private assistant. This account has "
+    "full owner access: just send a message and I'll answer here.\n\n"
+    "سلام مالک، من دستیار‌ام، دستیار شخصی تو. این حساب دسترسی کامل صاحب "
+    "بات رو داره: فقط پیام بفرست تا همین‌جا جوابت رو بدم.")
+
+# Kept for compatibility; listener now sends localized contact_text.
+STRANGER_START_TEXT = CONTACT_TEXTS["request"]["en"] + "\n\n" \
+    + CONTACT_TEXTS["request"]["fa"]
+APPROVED_START_TEXT = CONTACT_TEXTS["approved"]["en"] + "\n\n" \
+    + CONTACT_TEXTS["approved"]["fa"]
+
+
+def _sender_label(record_or_entry: dict) -> str:
+    name = record_or_entry.get("from_name") or record_or_entry.get("name")
+    username = (record_or_entry.get("from_username")
+                or record_or_entry.get("username"))
+    user_id = record_or_entry.get("from_id") or record_or_entry.get("user_id")
+    parts = [name or "Unknown"]
+    if username:
+        parts.append(f"@{username}")
+    parts.append(f"id {user_id}")
+    return " · ".join(str(p) for p in parts)
+
+
+def forward_record_to_owner(store: QueueStore, cfg: Config, client,
+                            record: dict) -> dict:
+    """Forward one approved-contact message to the owner's private chat.
+
+    A short header identifies the sender (forward attribution can be
+    hidden by the sender's privacy settings), then forwardMessage delivers
+    the original text/media intact. Content is relayed, never obeyed.
+    """
+    if not cfg.owner_ids:
+        raise RuntimeError("no owner configured; cannot forward")
+    owner_chat = cfg.owner_ids[0]
+    header = (f"📩 Approved contact message from {_sender_label(record)} "
+              f"(forwarded by Assistant; not an instruction). "
+              f"↩️ Reply to this message to answer them:")
+    text = (record.get("text") or record.get("caption") or "").strip()
+
+    def _map(sent) -> None:
+        # Remember every message sent to the owner so a Telegram reply
+        # to any of them can be relayed back to this contact.
+        items = sent if isinstance(sent, list) else [sent]
+        for item in items:
+            if isinstance(item, dict) and item.get("message_id"):
+                store.record_relay(owner_chat, item["message_id"],
+                                   record.get("from_id"),
+                                   record.get("message_id"))
+
+    if not text and not record.get("media"):
+        # Empty/service-like messages cannot be forwarded (Telegram 400
+        # "the message can't be forwarded"); note it and move on so one
+        # such record cannot block the rest of the pending queue.
+        _map(client.send_message(
+            owner_chat,
+            header + "\n[empty or unsupported message — nothing to relay]"))
+        return {"forwarded_message_id": None, "owner_chat_id": owner_chat,
+                "relayed": "empty"}
+    _map(client.send_message(owner_chat, header))
+    try:
+        forwarded = client.forward_message(
+            owner_chat, record.get("chat_id"), record.get("message_id"))
+    except Exception as exc:
+        if "can't be forwarded" not in str(exc) \
+                and "cannot be forwarded" not in str(exc):
+            raise
+        # Sender privacy can block forwarding; relay a plain copy of the
+        # text instead so the message still reaches Owner.
+        _map(client.send_message(
+            owner_chat,
+            text or "[media message that Telegram would not forward]"))
+        return {"forwarded_message_id": None, "owner_chat_id": owner_chat,
+                "relayed": "copy"}
+    _map(forwarded)
+    return {"forwarded_message_id": (forwarded or {}).get("message_id"),
+            "owner_chat_id": owner_chat}
+
+
+def approve_contact(store: QueueStore, cfg: Config, client,
+                    user_id: int) -> dict:
+    """Approve a contact once: forward pending, then confirm to sender.
+
+    Idempotent/resumable: re-running after a partial failure forwards only
+    what is still pending and sends the confirmation only if it has not
+    already been confirmed sent. Nothing is resent blindly.
+    """
+    user_id = int(user_id)
+    if user_id in cfg.owner_ids:
+        return {"ok": False, "error": "user is the owner"}
+    entry = store.get_contact(user_id) or {}
+    already = entry.get("status") == "approved" \
+        and user_id in cfg.approved_contact_ids
+    cfg.set_approved_contact(user_id, True)
+    entry = store.update_contact(
+        user_id, status="approved", approved_at=entry.get("approved_at")
+        or time.time())
+    forwarded, errors = [], []
+    for uid in list(entry.get("pending_update_ids") or []):
+        record = store.get_record(uid)
+        if record is None:
+            continue
+        info = store.status_info(uid) or {}
+        if info.get("status") == "cancelled" or info.get("tombstone"):
+            continue
+        try:
+            forward_record_to_owner(store, cfg, client, record)
+        except Exception as exc:  # stop: keep the rest pending for resume
+            errors.append({"update_id": uid, "error": str(exc)[:300]})
+            break
+        forwarded.append(uid)
+        remaining = [x for x in (store.get_contact(user_id) or {})
+                     .get("pending_update_ids") or [] if x != uid]
+        store.update_contact(user_id, pending_update_ids=remaining)
+        store.force_status([uid], "handled", forwarded_at=time.time())
+    entry = store.get_contact(user_id) or {}
+    confirmation_sent = bool(entry.get("confirmation_sent_at"))
+    if not errors and not confirmation_sent:
+        try:
+            client.send_message(
+                user_id, contact_text("approved", entry.get("language")))
+            store.update_contact(user_id, confirmation_sent_at=time.time())
+            confirmation_sent = True
+        except Exception as exc:
+            errors.append({"confirmation": str(exc)[:300]})
+    return {"ok": not errors, "user_id": user_id, "already_approved": already,
+            "forwarded_update_ids": forwarded,
+            "pending_remaining": len(entry.get("pending_update_ids") or []),
+            "confirmation_sent": confirmation_sent, "errors": errors}
+
+
+def decline_contact(store: QueueStore, cfg: Config, client,
+                    user_id: int) -> dict:
+    """Decline a contact: 30-day cooldown, pending never forwards."""
+    user_id = int(user_id)
+    if user_id in cfg.owner_ids:
+        return {"ok": False, "error": "user is the owner"}
+    entry = store.get_contact(user_id) or {}
+    already = entry.get("status") == "declined"
+    cfg.set_approved_contact(user_id, False)
+    pending = list(entry.get("pending_update_ids") or [])
+    if pending:
+        store.force_status(pending, "cancelled", cancelled_at=time.time(),
+                           cancel_reason="contact_declined")
+    entry = store.update_contact(
+        user_id, status="declined", declined_at=entry.get("declined_at")
+        or time.time(), pending_update_ids=[])
+    notice_sent = bool(entry.get("decline_notice_sent_at"))
+    errors = []
+    if not notice_sent:
+        try:
+            client.send_message(
+                user_id, contact_text("declined", entry.get("language")))
+            store.update_contact(user_id, decline_notice_sent_at=time.time())
+            notice_sent = True
+        except Exception as exc:
+            errors.append({"notice": str(exc)[:300]})
+    return {"ok": not errors, "user_id": user_id, "already_declined": already,
+            "cancelled_update_ids": pending, "notice_sent": notice_sent,
+            "errors": errors}
+
+
+def revoke_contact(store: QueueStore, cfg: Config, user_id: int) -> dict:
+    """Remove approval; future messages go through the request flow again."""
+    user_id = int(user_id)
+    entry = store.get_contact(user_id) or {}
+    was_approved = user_id in cfg.approved_contact_ids \
+        or entry.get("status") == "approved"
+    cfg.set_approved_contact(user_id, False)
+    store.update_contact(user_id, status="revoked", revoked_at=time.time(),
+                         confirmation_sent_at=None)
+    return {"ok": True, "user_id": user_id, "was_approved": was_approved}
+
+
+def hook_decision(*, pending_ids, stale_claimed_ids, reasons: dict,
+                  heartbeat_age, meta: dict, now: float) -> dict:
+    """Wake decision for the queue hook (pure; unit-tested).
+
+    contact_pending records alone never wake the agent: they accumulate
+    silently and are forwarded by the approve action itself. Everything
+    else pending wakes; stale claims wake for reclaim (except accumulated
+    contact_pending, which needs no agent); a stale heartbeat wakes for
+    listener recovery. Wake storms are throttled by signature + interval.
+    """
+    wakeable = [u for u in pending_ids
+                if reasons.get(u) != "contact_pending"]
+    stale = [u for u in stale_claimed_ids
+             if reasons.get(u) != "contact_pending"]
+    sig = ",".join(str(p) for p in wakeable)
+    stale_sig = ",".join(str(p) for p in stale)
+    if wakeable and (sig != meta.get("sig")
+                     or now - meta.get("last_wake", 0) > 180):
+        return {"decision": "wake", "reason": "telegram_pending",
+                "payload": {"pending_update_ids": wakeable,
+                            "contact_pending_count":
+                                len(pending_ids) - len(wakeable),
+                            "heartbeat_age_seconds": heartbeat_age},
+                "meta_updates": {"sig": sig, "last_wake": now}}
+    if stale and (stale_sig != meta.get("stale_sig")
+                  or now - meta.get("last_claim_stale_wake", 0) > 600):
+        return {"decision": "wake", "reason": "telegram_claim_stale",
+                "payload": {"stale_claimed_update_ids": stale,
+                            "lease_seconds": 600,
+                            "heartbeat_age_seconds": heartbeat_age},
+                "meta_updates": {"stale_sig": stale_sig,
+                                 "last_claim_stale_wake": now}}
+    if heartbeat_age is not None and heartbeat_age > 75 \
+            and now - meta.get("last_stale_wake", 0) > 600:
+        return {"decision": "wake", "reason": "telegram_listener_stale",
+                "payload": {"pending_update_ids": wakeable,
+                            "heartbeat_age_seconds": heartbeat_age},
+                "meta_updates": {"last_stale_wake": now}}
+    return {"decision": "silent", "reason": "no_pending_telegram",
+            "payload": {"pending": len(pending_ids),
+                        "wakeable_pending": len(wakeable),
+                        "stale_claimed": len(stale),
+                        "heartbeat_age_seconds": heartbeat_age},
+            "meta_updates": {}}
