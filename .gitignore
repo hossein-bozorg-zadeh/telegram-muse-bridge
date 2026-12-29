@@ -1,0 +1,12 @@
+# Local config holds real Telegram IDs; state holds message contents.
+local.json
+state/
+downloads/
+incoming/
+inbox/
+voice/
+conversation.md
+__pycache__/
+*.pyc
+.venv*/
+.env
