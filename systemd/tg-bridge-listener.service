@@ -1,0 +1,20 @@
+# Example systemd unit. Adjust the paths to where you cloned the repo,
+# and put TELEGRAM_BOT_TOKEN in the EnvironmentFile (chmod 600, outside
+# the repo) — never in this unit or in git.
+[Unit]
+Description=Telegram bridge listener (long polling)
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/telegram-bridge/listener.py
+WorkingDirectory=%h/telegram-bridge
+EnvironmentFile=%h/.config/telegram-bridge/env
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+KillMode=control-group
+
+[Install]
+WantedBy=default.target
