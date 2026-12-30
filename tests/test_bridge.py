@@ -22,7 +22,8 @@ from bridge_lib import (  # noqa: E402
     decline_contact, hook_decision, normalize_update, relevance,
     revoke_contact)
 from listener import (  # noqa: E402
-    Listener, TypingKeeper, parse_instant_command, parse_owner_command)
+    Listener, StatusKeeper, TypingKeeper, parse_instant_command,
+    parse_owner_command)
 import worker  # noqa: E402
 
 OWNER = 111
@@ -56,7 +57,8 @@ class FakeClient:
         self.calls = []
         self.batches = list(batches or [])
 
-    def get_updates(self, offset=None, timeout=50, allowed_updates=None):
+    def get_updates(self, offset=None, timeout=50, allowed_updates=None,
+                    limit=None):
         self.calls.append(("getUpdates", offset))
         self.last_allowed_updates = allowed_updates
         return self.batches.pop(0) if self.batches else []
@@ -74,13 +76,23 @@ class FakeClient:
                      message_thread_id=None, parse_mode=None, **kwargs):
         self.calls.append(("sendMessage", chat_id, text,
                            reply_to_message_id, message_thread_id,
-                           parse_mode))
+                           parse_mode, kwargs.get("buttons")))
         return [{"message_id": 999}]
 
     def send_voice(self, chat_id, path, caption=None,
                    reply_to_message_id=None, message_thread_id=None):
         self.calls.append(("sendVoice", chat_id, str(path)))
         return {"message_id": 1001}
+
+    def send_message_draft(self, chat_id, draft_id, text,
+                           message_thread_id=None):
+        self.calls.append(("sendMessageDraft", chat_id, draft_id, text))
+        return True
+
+    def edit_message_reply_markup(self, chat_id, message_id, buttons=None):
+        self.calls.append(("editMessageReplyMarkup", chat_id, message_id,
+                           buttons))
+        return True
 
     def answer_inline_query(self, inline_query_id, results, **kwargs):
         button = kwargs.get("button") or {}
@@ -571,7 +583,7 @@ class TestCallbacks(TempStoreMixin, unittest.TestCase):
         listener = Listener(client, self.store, lambda: cfg)
         counters = listener.process_updates([callback_update(1)])
         self.assertEqual(counters["queued"], 1)
-        self.assertIn(("answerCallbackQuery", "cb1", None), client.calls)
+        self.assertIn(("answerCallbackQuery", "cb1", "ثبت شد ✓"), client.calls)
 
     def test_discovery_not_signalled_in_group(self):
         client = FakeClient()
@@ -1342,6 +1354,66 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertEqual(pocket[0][-2:], ["--seed", "42"])
         self.assertTrue(any(c[0] == "ffmpeg" for c in calls))
 
+    def test_gemini_voice_primary_kore(self):
+        client = FakeClient()
+        listener, cfg = self.make_listener(client)
+        cfg.voice_engine_fa = "gemini"
+        rec = normalize_update(update(1, text="سلام"))
+        rec["is_owner"] = True; rec["reason"] = "owner_private"
+        self.store.ingest(1, rec)
+        claim = self.store.claim()
+        calls = []
+        def runner(argv, inp):
+            calls.append(argv)
+            return _fake_voice_runner(argv, inp)
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            chat_id=OWNER, message_id=10, text="سلام حسین، هوای آمل خوب است",
+            client=client, voice=True, voice_runner=runner,
+            log_path=Path(self.tmp.name) / "conversation.md")
+        self.assertTrue(result["voice"]["ok"])
+        self.assertEqual(result["voice"]["engine"], "gemini")
+        gem = [c for c in calls if any("gemini_tts" in a for a in c)]
+        self.assertEqual(len(gem), 1)
+        self.assertEqual(gem[0][gem[0].index("--voice") + 1], "Kore")
+        self.assertFalse(any("tts_onnx" in a for c in calls for a in c))
+        kinds = [c[0] for c in client.calls
+                 if c[0] in ("sendMessage", "sendVoice")]
+        self.assertEqual(kinds, ["sendMessage", "sendVoice", "sendMessage"])
+
+    def test_gemini_failure_falls_back_to_pocket_with_note(self):
+        client = FakeClient()
+        listener, cfg = self.make_listener(client)
+        cfg.voice_engine_fa = "gemini"
+        rec = normalize_update(update(1, text="سلام"))
+        rec["is_owner"] = True; rec["reason"] = "owner_private"
+        self.store.ingest(1, rec)
+        claim = self.store.claim()
+        def runner(argv, inp):
+            if any("gemini_tts" in a for a in argv):
+                raise RuntimeError("HTTP 429 quota")
+            return _fake_voice_runner(argv, inp)
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            chat_id=OWNER, message_id=10, text="سلام حسین",
+            client=client, voice=True, voice_runner=runner,
+            log_path=Path(self.tmp.name) / "conversation.md")
+        self.assertTrue(result["voice"]["ok"])
+        self.assertEqual(result["voice"]["engine"], "pocket")
+        self.assertIn("gemini", result["voice"]["fallback_from"])
+        texts = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertTrue(any("آفلاین ساختم" in t for t in texts))
+
+    def test_gemini_not_used_for_group_voice(self):
+        # Cloud TTS is owner-private only; group text stays local.
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {}
+            ogg = worker.generate_voice_file(
+                "سلام حسین", runner=_fake_voice_runner, out_dir=Path(tmp),
+                engine_fa="gemini", allow_cloud=False, meta=meta)
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(meta["engine"], "pocket")
+
     def test_post_single_channel_and_channels_command(self):
         client = FakeClient()
         listener, cfg = self.make_listener(client)
@@ -1519,7 +1591,9 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
 def _fake_voice_runner(argv, inp):
     """Pretend tts + ffmpeg succeeded, creating the output file."""
     import subprocess as _sp
-    if any("tts_onnx" in a for a in argv):  # pocket Persian TTS -> wav
+    if any("gemini_tts" in a for a in argv):
+        Path(argv[argv.index("--out") + 1]).write_bytes(b"ogg")
+    elif any("tts_onnx" in a for a in argv):  # pocket Persian TTS -> wav
         Path(argv[4]).write_bytes(b"wav")
     elif "tts" in argv[0]:
         Path(argv[argv.index("--output") + 1]).write_bytes(b"mp3")
@@ -1930,3 +2004,246 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
             "inline_feedback_share_denominator": 1}))
         with self.assertRaises(ValueError):
             client.set_inline_feedback(2)
+
+
+class TestLunaAdditions(TempStoreMixin, unittest.TestCase):
+    """Menu/quick actions/chat access/reminders/drafts/buttons/backlog.
+
+    Adapted from Yebe Khe/Luna's bridge additions; callback prefix is
+    pishi: and menu callbacks are owner-private only.
+    """
+
+    def cfg_file(self, **overrides):
+        data = {"owner_ids": [OWNER], "group_ids": [GROUP],
+                "bot_username": "assistant_bot", "bot_id": BOT_ID,
+                "bot_name_keywords": ["Muse"],
+                "state_dir": str(self.state_dir)}
+        data.update(overrides)
+        path = Path(self.tmp.name) / "local.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return Config.load(path)
+
+    def listener(self, client, cfg):
+        return Listener(client, self.store, lambda: cfg)
+
+    def test_menu_callback_owner_private_only(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        listener = self.listener(client, cfg)
+        counters = listener.process_updates([
+            callback_update(1, data="pishi:ui:main"),
+            callback_update(2, chat_id=STRANGER, from_id=STRANGER,
+                            data="pishi:ui:main"),
+            callback_update(3, chat_id=GROUP, chat_type="supergroup",
+                            data="pishi:ui:main"),
+        ])
+        self.assertEqual(counters["commands"], 3)
+        edits = [c for c in client.calls if c[0] == "editMessageText"]
+        self.assertEqual(len(edits), 1)  # only the owner-private click
+        self.assertEqual(edits[0][2], OWNER)
+        datas = [b["callback_data"] for row in edits[0][6] for b in row]
+        self.assertTrue(all(d.startswith("pishi:") for d in datas))
+        self.assertEqual(self.store.list_by_status("pending"), [])
+
+    def test_quick_action_queues_owner_record_only(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        listener = self.listener(client, cfg)
+        counters = listener.process_updates([
+            callback_update(1, data="pishi:quick:weather"),
+            callback_update(2, chat_id=STRANGER, from_id=STRANGER,
+                            data="pishi:quick:weather"),
+        ])
+        self.assertEqual(counters["queued"], 1)
+        self.assertEqual(counters["dropped"], 1)
+        pending = self.store.list_by_status("pending")
+        self.assertEqual(pending[0]["quick_action"], "weather")
+        self.assertTrue(pending[0]["is_owner"])
+
+    def test_chat_access_relevance_cap_and_expiry(self):
+        client = FakeClient()
+        cfg = self.cfg_file(
+            chat_contact_ids=[STRANGER], approved_contact_ids=[STRANGER],
+            chat_limits={str(STRANGER): {"daily_cap": 1}})
+        listener = self.listener(client, cfg)
+        rec = normalize_update(update(9, chat_id=STRANGER,
+                                      from_id=STRANGER, text="hi"))
+        self.assertEqual(relevance(rec, cfg), ("queue", "contact_chat"))
+        counters = listener.process_updates([
+            update(1, chat_id=STRANGER, from_id=STRANGER, text="one"),
+            update(2, chat_id=STRANGER, from_id=STRANGER, text="two"),
+        ])
+        self.assertEqual(counters["queued"], 1)  # daily cap = 1
+        self.assertEqual(counters["dropped"], 1)
+        # Expiry: grant lapses, contact is removed and told once.
+        cfg.set_chat_limit(STRANGER, daily_cap=50,
+                           expires_at=time.time() - 1)
+        counters = listener.process_updates([
+            update(3, chat_id=STRANGER, from_id=STRANGER, text="three")])
+        self.assertEqual(counters["dropped"], 1)
+        self.assertNotIn(STRANGER, cfg.chat_contact_ids)
+
+    def test_chat_access_grant_and_revoke_via_menu(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        listener = self.listener(client, cfg)
+        listener.process_updates([
+            update(1, chat_id=STRANGER, from_id=STRANGER, text="hello")])
+        listener.process_updates([
+            callback_update(2, data=f"pishi:access:toggle:{STRANGER}")])
+        self.assertIn(STRANGER, cfg.chat_contact_ids)
+        self.assertIn(STRANGER, cfg.approved_contact_ids)
+        notices = [c for c in client.calls
+                   if c[0] == "sendMessage" and c[1] == STRANGER]
+        self.assertTrue(notices)  # grant notice to the contact
+        listener.process_updates([
+            callback_update(3, data=f"pishi:access:toggle:{STRANGER}")])
+        self.assertNotIn(STRANGER, cfg.chat_contact_ids)
+
+    def test_reminders_parse_persian_times(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        listener = self.listener(client, cfg)
+        before = time.time()
+        msg = listener._add_reminder("۱۰ دقیقه دیگه به علی زنگ بزن", OWNER)
+        self.assertIn("ثبت شد", msg)
+        items = listener._load_reminders()
+        self.assertEqual(len(items), 1)
+        self.assertAlmostEqual(items[0]["due_at"], before + 600, delta=5)
+        self.assertEqual(items[0]["chat_id"], OWNER)
+        msg = listener._add_reminder("ساعت ۱۸:۳۰ دارو", OWNER)
+        self.assertIn("ثبت شد", msg)
+        self.assertEqual(len(listener._load_reminders()), 2)
+        self.assertIn("نفهمیدم", listener._add_reminder("یه چیزی", OWNER))
+
+    def test_decision_buttons_owner_only_and_callback_fields(self):
+        record = normalize_update(callback_update(5, data="pishi:d5:yes"))
+        self.assertEqual(record["decision_id"], "d5")
+        self.assertEqual(record["decision_value"], "yes")
+        client = FakeClient()
+        cfg = self.cfg_file()
+        self.store.ingest(1, normalize_update(update(1, text="choose")))
+        claim = self.store.claim(limit=1)
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            text="pick one", client=client,
+            log_path=Path(self.tmp.name) / "c.md",
+            buttons=[[{"text": "Yes", "callback_data": "pishi:d1:yes"}]])
+        self.assertTrue(result["ok"])
+        sent = [c for c in client.calls if c[0] == "sendMessage"]
+        self.assertEqual(sent[0][6][0][0]["callback_data"], "pishi:d1:yes")
+        # Buttons in a group reply are refused without sending.
+        self.store.ingest(2, normalize_update(update(
+            2, chat_id=GROUP, chat_type="supergroup", text="@assistant_bot hi")))
+        claim = self.store.claim(limit=1)
+        result = worker.do_reply(
+            self.store, cfg, update_id=2, token=claim["claim_token"],
+            text="pick", client=client,
+            log_path=Path(self.tmp.name) / "c.md",
+            buttons=[[{"text": "Yes", "callback_data": "pishi:d2:yes"}]])
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["sent"])
+
+    def test_reply_chat_must_match_triggering_chat(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        self.store.ingest(1, normalize_update(update(1, text="hi")))
+        claim = self.store.claim(limit=1)
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            chat_id=STRANGER, text="wrong chat", client=client,
+            log_path=Path(self.tmp.name) / "c.md")
+        self.assertFalse(result["ok"])
+        self.assertEqual([c for c in client.calls
+                          if c[0] == "sendMessage"], [])
+
+    def test_backlog_drop_cancels_pending_and_drains(self):
+        cfg = self.cfg_file()
+        self.store.ingest(1, normalize_update(update(1, text="old")))
+        client = FakeClient(batches=[[update(2, text="older")]])
+        listener = self.listener(client, cfg)
+        dropped = listener.drop_backlog()
+        self.assertEqual(dropped, 2)
+        self.assertEqual(self.store.status_of(1), "cancelled")
+        self.assertEqual(self.store.list_by_status("pending"), [])
+
+    def test_music_toggle_via_menu_edits_owner_chat(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        self.store.record_channel_post(
+            {"message_id": 5, "date": 1700000000,
+             "chat": {"id": -100555, "type": "channel", "title": "Music"}})
+        listener = self.listener(client, cfg)
+        listener.process_updates([
+            callback_update(1, data="pishi:music:toggle:-100555")])
+        self.assertEqual(cfg.music_channel_ids, [-100555])
+        edits = [c for c in client.calls if c[0] == "editMessageText"]
+        self.assertEqual(edits[0][2], OWNER)  # not the channel id
+        listener.process_updates([
+            callback_update(2, data="pishi:music:toggle:-100555")])
+        self.assertEqual(cfg.music_channel_ids, [])
+
+    def test_voice_toggle_persists_and_replies_with_voice(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        listener = self.listener(client, cfg)
+        listener.process_updates([
+            callback_update(1, data="pishi:ui:voice_toggle")])
+        self.assertTrue(cfg.voice_reply)
+        self.assertTrue(Config.load(cfg.path).voice_reply)
+        self.store.ingest(2, normalize_update(update(2, text="hi")))
+        claim = self.store.claim(limit=1)
+        result = worker.do_reply(
+            self.store, cfg, update_id=2, token=claim["claim_token"],
+            text="hello there", client=client,
+            log_path=Path(self.tmp.name) / "c.md",
+            voice_runner=_fake_voice_runner)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["voice"]["ok"])
+
+    def test_voice_engine_toggle_persists(self):
+        client = FakeClient()
+        cfg = self.cfg_file()
+        self.assertEqual(cfg.voice_engine_fa, "pocket")
+        listener = self.listener(client, cfg)
+        listener.process_updates([
+            callback_update(1, data="pishi:ui:voice_engine_toggle")])
+        self.assertEqual(cfg.voice_engine_fa, "gemini")
+        self.assertEqual(Config.load(cfg.path).voice_engine_fa, "gemini")
+        listener.process_updates([
+            callback_update(2, data="pishi:ui:voice_engine_toggle")])
+        self.assertEqual(cfg.voice_engine_fa, "pocket")
+
+    def test_status_keeper_sends_draft_until_handled(self):
+        client = FakeClient()
+        self.store.ingest(1, normalize_update(update(1, text="hi")))
+        keeper = StatusKeeper(client, self.store, max_seconds=3)
+        keeper.start(OWNER, 1)
+        deadline = time.time() + 2
+        while time.time() < deadline and not client.calls:
+            time.sleep(0.05)
+        drafts = [c for c in client.calls if c[0] == "sendMessageDraft"]
+        self.assertTrue(drafts)
+        self.assertEqual(drafts[0][2], 1)  # draft_id = update_id
+
+    def test_tg_draft_and_markup_payloads(self):
+        sent = []
+
+        def transport(method, payload, files):
+            sent.append((method, payload))
+            return True
+
+        client = tg.TelegramClient(transport=transport)
+        self.assertTrue(client.send_message_draft(OWNER, 42, "working"))
+        self.assertEqual(sent[-1][0], "sendMessageDraft")
+        with self.assertRaises(ValueError):
+            client.send_message_draft(OWNER, 0, "x")
+        client.edit_message_reply_markup(OWNER, 7, [])
+        self.assertEqual(sent[-1][0], "editMessageReplyMarkup")
+
+    def test_public_dict_hides_owner_ids(self):
+        cfg = self.cfg_file(chat_contact_ids=[STRANGER])
+        public = cfg.public_dict()
+        self.assertNotIn("owner_ids", public)
+        self.assertEqual(public["owner_count"], 1)
+        self.assertEqual(public["chat_contact_ids"], [STRANGER])
