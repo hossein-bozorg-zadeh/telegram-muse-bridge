@@ -804,6 +804,64 @@ class TestChannelDiscovery(TempStoreMixin, unittest.TestCase):
         listener.poll_once()
         self.assertIn("channel_post", client.last_allowed_updates)
 
+    def test_music_channel_audio_captured_and_deduped(self):
+        client = FakeClient()
+        cfg = make_cfg(music_channel_ids=[-100555]); cfg.state_dir = self.state_dir
+        listener = Listener(client, self.store, lambda: cfg)
+        post = channel_post_update(1)
+        post["channel_post"].pop("text")
+        post["channel_post"]["caption"] = "Johnny Cash - Hurt"
+        post["channel_post"]["audio"] = {
+            "performer": "Johnny Cash", "title": "Hurt",
+            "file_name": "Hurt.mp3", "duration": 216,
+            "mime_type": "audio/mpeg", "file_id": "secret-ish-id"}
+        counters = listener.process_updates([post])
+        self.assertEqual(counters["channel_posts"], 1)
+        self.assertEqual(counters["channel_songs"], 1)
+        self.assertEqual(counters["queued"], 0)
+        self.assertEqual(client.calls, [])  # never replies in channel
+        out = self.store.list_channel_songs()
+        self.assertEqual(out["count"], 1)
+        song = out["songs"][0]
+        self.assertEqual(song["chat_id"], -100555)
+        self.assertEqual(song["message_id"], 10)
+        self.assertEqual(song["performer"], "Johnny Cash")
+        self.assertEqual(song["title"], "Hurt")
+        self.assertEqual(song["file_name"], "Hurt.mp3")
+        self.assertEqual(song["caption"], "Johnny Cash - Hurt")
+        self.assertNotIn("file_id", song)
+        # Direct redelivery (same chat_id+message_id) dedupes.
+        again = self.store.record_channel_song(
+            post["channel_post"], [-100555])
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(self.store.list_channel_songs()["count"], 1)
+
+    def test_non_allowlisted_channel_audio_not_captured(self):
+        post = channel_post_update(1, chat_id=-100777)
+        post["channel_post"]["audio"] = {"performer": "A", "title": "B"}
+        self.assertIsNone(self.store.record_channel_song(
+            post["channel_post"], [-100555]))
+        self.assertEqual(self.store.list_channel_songs()["count"], 0)
+        # Discovery metadata still recorded by the listener path.
+        self.store.record_channel_post(post["channel_post"])
+        self.assertEqual(len(self.store.list_channels()), 1)
+
+    def test_music_channel_text_post_not_captured(self):
+        post = channel_post_update(1, text="just words")
+        self.assertIsNone(self.store.record_channel_song(
+            post["channel_post"], [-100555]))
+        self.assertEqual(self.store.list_channel_songs(),
+                         {"count": 0, "songs": []})
+
+    def test_music_channel_audio_document_captured(self):
+        post = channel_post_update(1)
+        post["channel_post"]["document"] = {
+            "file_name": "Artist_-_Song.flac",
+            "mime_type": "audio/flac"}
+        song = self.store.record_channel_song(post["channel_post"], [-100555])
+        self.assertEqual(song["file_name"], "Artist_-_Song.flac")
+        self.assertEqual(self.store.list_channel_songs(limit=1)["count"], 1)
+
     def test_default_claim_lease_is_600(self):
         self.assertEqual(Config({}).claim_lease_seconds, 600)
 
@@ -1206,7 +1264,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertTrue(result["voice"]["ok"])
         self.assertTrue(any(c[0] == "sendVoice" for c in client.calls))
 
-    def test_voice_persian_skipped_text_still_sent(self):
+    def test_voice_persian_pocket_tts_sent(self):
         client = FakeClient()
         listener, cfg = self.make_listener(client)
         rec = normalize_update(update(1, text="سلام"))
@@ -1215,12 +1273,47 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         claim = self.store.claim()
         result = worker.do_reply(
             self.store, cfg, update_id=1, token=claim["claim_token"],
-            chat_id=OWNER, message_id=10, text="سلام مالک",
+            chat_id=OWNER, message_id=10, text="سلام مالک، هوای آمل خوب است",
             client=client, voice=True,
+            voice_runner=_fake_voice_runner,
             log_path=Path(self.tmp.name) / "conversation.md")
         self.assertTrue(result["ok"])
-        self.assertFalse(result["voice"]["ok"])
-        self.assertIn("Persian", result["voice"]["error"])
+        self.assertTrue(result["voice"]["ok"])
+        self.assertTrue(any(c[0] == "sendVoice" for c in client.calls))
+
+    def test_persian_tts_lexicon_chunking_and_routing(self):
+        # Amol pronunciation is a G2P phoneme fix (?Amol, bare final L);
+        # prepared text keeps normal spelling, emoji dropped.
+        prepared = worker._prepare_persian_tts_text("هوای آمل 🐱 خوب است")
+        self.assertIn("آمل", prepared)
+        self.assertNotIn("🐱", prepared)
+        # Chunking respects the limit and keeps every sentence.
+        text = " ".join(["این یک جمله آزمایشی است."] * 30)
+        chunks = worker._chunk_persian_text(text, limit=100)
+        self.assertTrue(all(len(c) <= 100 for c in chunks))
+        self.assertEqual(" ".join(chunks).count("جمله"), 30)
+        # Routing follows the dominant script.
+        self.assertTrue(worker._is_persian_dominant("سلام مالک hello"))
+        self.assertFalse(worker._is_persian_dominant(
+            "hello owner, this is mostly English سلام"))
+
+    def test_persian_voice_file_fake_runner(self):
+        calls = []
+        def runner(argv, inp):
+            calls.append(argv)
+            return _fake_voice_runner(argv, inp)
+        with tempfile.TemporaryDirectory() as tmp:
+            ogg = worker.generate_voice_file(
+                "سلام مالک، هوای آمل آفتابی است", runner=runner,
+                out_dir=Path(tmp))
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(ogg.suffix, ".ogg")
+        pocket = [c for c in calls if any("tts_onnx" in a for a in c)]
+        self.assertEqual(len(pocket), 1)
+        self.assertIn("آمل", pocket[0][2])
+        self.assertIn("female_narration.wav", pocket[0][3])
+        self.assertEqual(pocket[0][-2:], ["--seed", "42"])
+        self.assertTrue(any(c[0] == "ffmpeg" for c in calls))
 
     def test_post_single_channel_and_channels_command(self):
         client = FakeClient()
@@ -1399,7 +1492,9 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
 def _fake_voice_runner(argv, inp):
     """Pretend tts + ffmpeg succeeded, creating the output file."""
     import subprocess as _sp
-    if "tts" in argv[0]:
+    if any("tts_onnx" in a for a in argv):  # pocket Persian TTS -> wav
+        Path(argv[4]).write_bytes(b"wav")
+    elif "tts" in argv[0]:
         Path(argv[argv.index("--output") + 1]).write_bytes(b"mp3")
     else:  # ffmpeg ... in.mp3 ... out.ogg
         Path(argv[-1]).write_bytes(b"ogg")
