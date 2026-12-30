@@ -66,7 +66,15 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_lib import (  # noqa: E402
     Config, QueueStore, TrackedClient, approve_contact, delete_sweep,
-    decline_contact, forward_record_to_owner, revoke_contact)
+    decline_contact, doctor_report, extract_video_frames,
+    forward_record_to_owner, revoke_contact, stream_chunks,
+    transcribe_file)
+
+from gap78 import (  # noqa: E402
+    PairingLock, RouteStore, console_stats, summarize_text)
+from gap9 import (  # noqa: E402
+    TopicLabels, fast_lane_status, memory_export, memory_import,
+    multi_bot_status, take_screenshot)
 
 DEFAULT_CONVERSATION_LOG = Path(__file__).resolve().parent / "conversation.md"
 
@@ -488,7 +496,10 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
              message_thread_id: int | None = None, text: str,
              client=None, log_path: Path | None = None,
              parse_mode: str | None = None, voice: bool = False,
-             voice_runner=None, buttons: list | None = None) -> dict:
+             rich: bool | None = None,
+             voice_runner=None, buttons: list | None = None,
+             stream: bool = False, export_button: bool | None = None,
+             sleep=time.sleep, override_lock: bool = False) -> dict:
     """Send a reply and mark handled, with cancel/duplicate guards.
 
     Refuses (without sending) if the record was cancelled/tombstoned by
@@ -496,6 +507,10 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     state immediately before send is the duplicate guard.
     """
     record = store.get_record(update_id)
+    if not override_lock:
+        from owner_commands import OwnerCommands
+        if OwnerCommands(store.dir, cfg).write_locked():
+            return {"ok": False, "sent": False, "error": "write lock on (/unlock in Telegram or --override-lock)"}
     if (not voice and getattr(cfg, "voice_reply", False) and record
             and record.get("chat_type") == "private"
             and record.get("from_id") in cfg.owner_ids):
@@ -621,6 +636,19 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     if message_thread_id is None and record:
         message_thread_id = record.get("message_thread_id")
     client = TrackedClient(client or _load_tg_client(), store)
+    # One-tap .md export (gap batch 4): owner-private long replies get
+    # a button; listener sends state/exports/reply-<id>.md on tap.
+    _owner_priv = bool(record and record.get("chat_type") == "private"
+                       and record.get("from_id") in cfg.owner_ids)
+    _want_export = (bool(getattr(cfg, "export_buttons", True))
+                    and len(text) > 1500) if export_button is None \
+        else export_button
+    export_info = None
+    if _want_export and _owner_priv and not buttons:
+        store.save_export(update_id, text)
+        buttons = [[{"text": "📄 Export .md",
+                     "callback_data": f"pishi:export:{update_id}"}]]
+        export_info = {"export_button": True}
     voice_result = None
     sent = None
     if voice:
@@ -673,11 +701,43 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
                 else "موتور اول جواب نداد، ویس رو با موتور جایگزین ساختم 🐱",
                 reply_to_message_id=message_id,
                 message_thread_id=message_thread_id)
+    elif stream or getattr(cfg, "streaming_replies", False):
+        # Streaming via send + progressive edits, rate-limit guard:
+        # <=8 edits, >=1.2s apart, 429 stops (partial stays, claim
+        # untouched so it can be completed, never blind-resent).
+        chunks = stream_chunks(text)
+        _t0 = time.time()
+        try:
+            sent = client.send_message(
+                chat_id, chunks[0], reply_to_message_id=message_id,
+                message_thread_id=message_thread_id,
+                buttons=buttons if len(chunks) == 1 else None)
+            mid = sent[0]["message_id"]
+            for chunk in chunks[1:]:
+                sleep(1.2)
+                client.edit_message_text(
+                    chunk, chat_id=chat_id, message_id=mid,
+                    buttons=buttons if chunk is chunks[-1] else None)
+        except Exception as exc:
+            if getattr(exc, "error_code", None) == 429 or \
+                    getattr(exc, "retry_after", None) is not None:
+                return {"ok": False, "sent": bool(sent),
+                        "error": "rate_limited_stream_partial",
+                        "retry_after": getattr(exc, "retry_after", None),
+                        "status": "claimed"}
+            raise
+        store.record_latency("reply_stream_ms",
+                             (time.time() - _t0) * 1000)
     else:
+        use_rich = bool(getattr(cfg, "rich_messages", True)) \
+            if rich is None else rich
+        _t0 = time.time()
         sent = client.send_message(
             chat_id, text, reply_to_message_id=message_id,
             message_thread_id=message_thread_id, parse_mode=parse_mode,
-            buttons=buttons)
+            buttons=buttons, rich=use_rich and not buttons,
+            auto_rtl=bool(getattr(cfg, "auto_rtl", True)))
+        store.record_latency("reply_send_ms", (time.time() - _t0) * 1000)
     handled = store.mark_handled(update_id, token)
     logged = append_conversation_log(
         log_path or conversation_log_path(cfg), record, text, chat_id)
@@ -686,6 +746,8 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
               "handled": handled, "conversation_logged": logged}
     if voice_result is not None:
         result["voice"] = voice_result
+    if export_info:
+        result.update(export_info)
     return result
 
 
@@ -727,6 +789,14 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("show-config")
     sub.add_parser("heartbeat")
     sub.add_parser("retry-failed")
+    p = sub.add_parser("doctor", help="offline health diagnosis + fix hints")
+    p.add_argument("--json", action="store_true")
+    sub.add_parser("latency", help="latency stats (ack/reply p50/p95)")
+    p = sub.add_parser("video-frames", help="extract frames via ffmpeg")
+    p.add_argument("--input", required=True); p.add_argument("--out-dir", required=True)
+    p.add_argument("--count", type=int, default=4)
+    p = sub.add_parser("transcribe", help="transcribe audio (configured engine; Persian Whisper weak)")
+    p.add_argument("--input", required=True); p.add_argument("--language", default="")
 
     p = sub.add_parser("list-pending")
     p.add_argument("--limit", type=int, default=50)
@@ -756,6 +826,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--decision-id",
                    help="decision slug for --button callbacks; "
                         "defaults to d<update_id>")
+    p.add_argument("--rich", action="store_true", default=None,
+                   help="force Rich Message (default: config rich_messages)")
+    p.add_argument("--no-rich", dest="rich", action="store_false",
+                   help="disable Rich Message for this reply")
+    p.add_argument("--stream", action="store_true",
+                   help="streaming reply via progressive edits (guarded)")
+    p.add_argument("--export-button", action="store_true", default=None,
+                   help="force one-tap .md export button (owner-private)")
+    p.add_argument("--override-lock", action="store_true", help="send despite /lock write-pause (owner decision)")
+    p.add_argument("--preview", action="store_true", help="preview-confirm: print reply, send nothing")
     p.add_argument("--voice", action="store_true",
                    help="also send a spoken voice note (English via TTS_CMD; "
                         "Persian via local pocket TTS). Only when Owner asks.")
@@ -797,6 +877,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--chat-id", type=int, required=True)
     p.add_argument("--cap", type=int, default=500)
 
+    p = sub.add_parser("send-poll", help="send poll/quiz (owner-requested)")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--question", required=True)
+    p.add_argument("--option", action="append", required=True)
+    p.add_argument("--quiz", action="store_true")
+    p.add_argument("--correct", type=int)
+    p.add_argument("--explanation")
+    p.add_argument("--thread-id", type=int)
+    for _name in ("send-location", "send-venue", "send-dice",
+                  "send-contact", "send-sticker", "pin-message",
+                  "unpin-message", "copy-message", "send-media-group",
+                  "stop-poll"):
+        p = sub.add_parser(_name, help=f"{_name} (owner-requested; JSON args via --json)")
+        p.add_argument("--chat-id", type=int, required=True)
+        p.add_argument("--json", default="{}",
+                       help="extra kwargs as JSON object")
     p = sub.add_parser("allow-group",
                        help="allowlist a group after owner confirmation")
     p.add_argument("--chat-id", type=int, required=True)
@@ -816,6 +912,26 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--update-id", type=int, required=True)
     p.add_argument("--reason", default="cancelled by operator")
 
+    p = sub.add_parser("pairing-lock",
+                       help="pairing-code lock (opt-in): new code "
+                            "shown only here, status, unpair-all")
+    p.add_argument("action", choices=["new", "status", "unpair-all"])
+    p = sub.add_parser("routes", help="side-chat routing labels")
+    p.add_argument("--chat-id", type=int)
+    sub.add_parser("summarize", help="extractive summary of stdin")
+    sub.add_parser("console-stats",
+                   help="web-console stats JSON (read-only)")
+    p = sub.add_parser("screen", help="screenshot URL (local tool or honest stub)")
+    p.add_argument("--url", required=True); p.add_argument("--out")
+    p = sub.add_parser("memory-export", help="export notes/memory/routes JSON")
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("memory-import", help="merge a memory export back")
+    p.add_argument("--in", dest="in_path", required=True)
+    p = sub.add_parser("topic-label", help="topic-per-account routing labels")
+    p.add_argument("--chat-id", type=int); p.add_argument("--thread-id", type=int)
+    p.add_argument("--label", help="set label (empty string clears)")
+    sub.add_parser("fast-lane-status", help="fast-lane config/env status")
+    sub.add_parser("multi-bot-status", help="second-bot placeholder status")
     p = sub.add_parser("pairing")
     p.add_argument("action", choices=["enable", "disable", "status"])
     p.add_argument("--ttl", type=int, default=600,
@@ -825,7 +941,24 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.load(args.config)
     store = QueueStore(cfg.state_dir)
 
-    if args.command == "status":
+    if args.command == "doctor":
+        result = doctor_report(cfg, store)
+        if not args.json:
+            for c in result["checks"]:
+                print(("✅ " if c["ok"] else "❌ ") + c["name"] + ": "
+                      + str(c["detail"]) + ((" → " + c["fix"]) if c["fix"] else ""))
+            print("latency:", json.dumps(result["latency"]))
+            return 0 if result["ok"] else 1
+    elif args.command == "latency":
+        result = {"ok": True, "latency": store.latency_stats()}
+    elif args.command == "video-frames":
+        result = extract_video_frames(args.input, args.out_dir,
+                                      count=args.count)
+    elif args.command == "transcribe":
+        result = transcribe_file(
+            args.input, command=getattr(cfg, "transcribe_command", ""),
+            language=args.language)
+    elif args.command == "status":
         result = {**store.summary(), "pairing": store.pairing_status(),
                   "scope": "owner_private+contacts+groups+inline+guest+channels",
                   "channels": store.list_channels(),
@@ -867,7 +1000,15 @@ def main(argv: list[str] | None = None) -> int:
                     "decision_message_text",
                     "kind", "query", "inline_message_id", "result_id",
                     "guest_query_id",
-                    "recent_same_query", "duplicate_update_id")
+                    "recent_same_query", "duplicate_update_id",
+                    "media_group_id", "album", "poll", "location",
+                    "venue", "dice", "contact", "reactions_new",
+                    "reactions_old", "reaction_counts", "poll_id",
+                    "option_ids", "transcript", "transcript_engine",
+                    "target_label", "side_chat", "ambient_context",
+                    "short_memory", "rotated_to", "agent_task",
+                    "quiet_hours", "source", "title",
+                    "reply_to_text", "reply_to_from_name")
             slim_records = []
             for r in result["records"]:
                 slim = {k: r.get(k) for k in keep}
@@ -892,13 +1033,22 @@ def main(argv: list[str] | None = None) -> int:
                 parser.error('each --button must be "label=ascii_slug"')
             rows.append([{"text": label,
                           "callback_data": f"pishi:{decision_id}:{value}"}])
-        result = do_reply(store, cfg, update_id=args.update_id,
-                          token=args.token, chat_id=args.chat_id,
-                          message_id=args.message_id,
-                          message_thread_id=args.message_thread_id,
-                          text=sys.stdin.read(),
-                          parse_mode=args.parse_mode, voice=args.voice,
-                          buttons=rows or None)
+        _text = sys.stdin.read()
+        if args.preview:
+            result = {"ok": True, "preview": True, "sent": False,
+                      "text": _text, "chars": len(_text),
+                      "note": "preview-confirm: nothing sent; rerun without --preview to send"}
+        else:
+            result = do_reply(store, cfg, update_id=args.update_id,
+                              token=args.token, chat_id=args.chat_id,
+                              message_id=args.message_id,
+                              message_thread_id=args.message_thread_id,
+                              text=_text,
+                              parse_mode=args.parse_mode, voice=args.voice,
+                              rich=args.rich, stream=args.stream,
+                              export_button=args.export_button,
+                              buttons=rows or None,
+                              override_lock=args.override_lock)
     elif args.command == "forward":
         result = do_forward(store, cfg, update_id=args.update_id,
                             token=args.token)
@@ -968,6 +1118,28 @@ def main(argv: list[str] | None = None) -> int:
         result = delete_sweep(store, cfg, client, args.chat_id,
                               is_group=is_group,
                               cap=max(1, min(500, args.cap)))
+    elif args.command == "send-poll":
+        _c = TrackedClient(_load_tg_client(), store)
+        result = {"ok": True, "result": _c.send_poll(
+            args.chat_id, args.question, args.option, quiz=args.quiz,
+            correct_option_id=args.correct, explanation=args.explanation,
+            message_thread_id=args.thread_id)}
+    elif args.command in ("send-location", "send-venue", "send-dice",
+                          "send-contact", "send-sticker", "pin-message",
+                          "unpin-message", "copy-message",
+                          "send-media-group", "stop-poll"):
+        _c = TrackedClient(_load_tg_client(), store)
+        _kw = json.loads(args.json)
+        _method = {"send-location": "send_location",
+                   "send-venue": "send_venue", "send-dice": "send_dice",
+                   "send-contact": "send_contact",
+                   "pin-message": "pin_message",
+                   "unpin-message": "unpin_message",
+                   "copy-message": "copy_message",
+                   "send-media-group": "send_media_group",
+                   "stop-poll": "stop_poll"}[args.command]
+        result = {"ok": True,
+                  "result": getattr(_c, _method)(args.chat_id, **_kw)}
     elif args.command == "allow-group":
         result = cfg.allow_group(args.chat_id, args.title)
     elif args.command == "handled":
@@ -979,6 +1151,49 @@ def main(argv: list[str] | None = None) -> int:
         result = store.cancel_record(args.update_id, args.reason)
     elif args.command == "retry-failed":
         result = {"retried": store.retry_failed()}
+    elif args.command == "pairing-lock":
+        lock = PairingLock(store.dir)
+        if args.action == "new":
+            result = {"ok": True, "code": lock.new_code(),
+                      "note": "show only to owner; expires in 10 min; "
+                              "send /pair <code> in Telegram"}
+        elif args.action == "unpair-all":
+            lock.unpair_all(); result = {"ok": True, "unpaired": True}
+        else:
+            result = {"ok": True,
+                      "enabled": bool(getattr(
+                          cfg, "pairing_lock_enabled", False))}
+    elif args.command == "routes":
+        routes = RouteStore(store.dir)
+        result = {"ok": True, "sessions": routes.sessions(args.chat_id),
+                  "current": (routes.current(args.chat_id)
+                              if args.chat_id else None)}
+    elif args.command == "summarize":
+        result = {"ok": True, "summary": summarize_text(sys.stdin.read())}
+    elif args.command == "console-stats":
+        result = {"ok": True, "stats": console_stats(store, cfg)}
+    elif args.command == "screen":
+        if not getattr(cfg, "screen_enabled", False):
+            result = {"ok": False, "error": "screen_enabled is off"}
+        else:
+            result = take_screenshot(
+                args.url, args.out or (store.dir / "screen" / "latest.png"))
+    elif args.command == "memory-export":
+        result = memory_export(store.dir, args.out)
+    elif args.command == "memory-import":
+        result = memory_import(store.dir, args.in_path)
+    elif args.command == "topic-label":
+        labels = TopicLabels(store.dir)
+        if args.label is not None and args.chat_id and args.thread_id:
+            result = labels.set_label(args.chat_id, args.thread_id,
+                                      args.label)
+        else:
+            result = {"ok": True, "labels": labels.all(),
+                      "config_labels": getattr(cfg, "topic_labels", {})}
+    elif args.command == "fast-lane-status":
+        result = {"ok": True, **fast_lane_status(cfg)}
+    elif args.command == "multi-bot-status":
+        result = {"ok": True, **multi_bot_status(cfg)}
     elif args.command == "pairing":
         if args.action == "enable":
             if cfg.owner_ids:

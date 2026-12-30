@@ -1,0 +1,13 @@
+# Optional: docker compose up -d  (token via environment/.env only,
+# never committed; config/state are volumes, not image layers)
+services:
+  bridge:
+    build: .
+    restart: unless-stopped
+    environment:
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:?set in .env, never commit}"
+    volumes:
+      - ./local.json:/app/local.json:ro
+      - bridge-state:/app/state
+volumes:
+  bridge-state:

@@ -36,15 +36,26 @@ from bridge_lib import (  # noqa: E402
     approve_contact, chosen_inline_decision, contact_text, decline_contact,
     detect_language, guest_decision,
     normalize_chosen_inline_result, normalize_guest_message,
-    TrackedClient, normalize_update,
-    relevance, revoke_contact)
+    TrackedClient, coalesce_album_updates, event_decision,
+    normalize_poll_update, normalize_reaction_update, normalize_update,
+    relevance, revoke_contact, transcribe_file)
 import tg  # noqa: E402
+from owner_commands import BRIDGE_VERSION, OWNER_COMMANDS, OwnerCommands  # noqa: E402
+
+from gap78 import (  # noqa: E402
+    KEEP_AWAKE_NOTE, MOD_COMMANDS, AmbientBuffer, Moderation,
+    PairingLock, RouteStore, ShortMemory, execute_moderation,
+    in_quiet_hours, keepawake_status, make_console_handler,
+    make_webhook_handler, maybe_rotate, parse_agent_task,
+    serve_localhost, set_keepawake, summarize_text)
+from gap9 import (  # noqa: E402
+    TopicLabels, fast_lane_external, fast_lane_reply, take_screenshot)
 
 log = logging.getLogger("tg-listener")
 
 INSTANT_COMMANDS = ("/start", "/help", "/status", "/cancel", "/contacts",
                     "/approve", "/decline", "/revoke", "/channels", "/post",
-                    "/delete")
+                    "/delete", "/screen") + OWNER_COMMANDS + MOD_COMMANDS
 HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message and I'll answer here.\n"
              "/start — welcome\n/help — this help\n"
              "/status — bridge and queue status\n"
@@ -59,6 +70,14 @@ HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message 
              "/delete — reply to one of my messages to delete it "
              "(or /delete <message_id>; also: delete / حذف / پاک کن; "
              "\"delete your messages\" deletes all of mine here)\n"
+             "/today /goals /search <words> /note <text> /quiz /ping /version\n"
+             "/lock /unlock — pause/resume bot writes\n"
+             "/language en|fa · /approvals — read-only mirror\n"
+             "/chats /new <name> /main — side-chat routing labels\n"
+             "/summarize — reply to a message to summarize it\n"
+             "/keepawake /sleep — desired mode + honest VM limits\n"
+             "Group (owner, confirm-first): /warn /mute /unmute /kick "
+             "by replying to a user, then /confirm-mod\n"
              "↩️ Reply to a forwarded contact message to answer them")
 
 
@@ -316,6 +335,7 @@ class Listener:
     def process_updates(self, updates: list[dict]) -> dict:
         """Apply policy + durable ingest for a batch. Returns counters."""
         cfg = self.config_loader()
+        updates = coalesce_album_updates(updates)
         counters = {"queued": 0, "dropped": 0, "duplicates": 0, "adopted": 0,
                     "commands": 0, "channel_posts": 0,
                     "channel_songs": 0}
@@ -431,6 +451,16 @@ class Listener:
                 self._signal(record)
                 continue
             if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith("pishi:export:"):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="export_button")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                self._handle_export_callback(callback, cfg)
+                continue
+            if isinstance(callback, dict) and str(
                     callback.get("data") or "").startswith(
                         ("pishi:ui:", "pishi:contact:", "pishi:access:",
                          "pishi:rem:", "pishi:limit:", "pishi:music:")):
@@ -483,12 +513,75 @@ class Listener:
                 if song and not song.get("duplicate"):
                     counters["channel_songs"] += 1
                 continue
+            if update.get("_album_merged"):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="album_merged")
+                counters["duplicates" if result["duplicate"]
+                         else "dropped"] += 1
+                continue
+            event = normalize_reaction_update(update) \
+                or normalize_poll_update(update)
+            if event is not None:
+                decision, reason = event_decision(event, cfg)
+                if decision == "queue":
+                    event["is_owner"] = event.get("from_id") in cfg.owner_ids
+                    result = self.store.ingest(update_id, event)
+                    counters["duplicates" if result["duplicate"]
+                             else "queued"] += 1
+                    if not result["duplicate"]:
+                        self._signal(event)
+                else:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason=reason)
+                    counters["duplicates" if result["duplicate"]
+                             else "dropped"] += 1
+                continue
             record = normalize_update(update)
             if record is None:
                 result = self.store.ingest(update_id, None,
                                            drop_reason="no_message")
                 counters["dropped" if not result["duplicate"]
                          else "duplicates"] += 1
+                continue
+            # Bot-to-bot task board (batch 8, opt-in): [AGENT-TASK]
+            # from another bot in an ALLOWLISTED group queues as a
+            # task for the agent; quiet hours flag it, never reply
+            # automatically. Other bot messages stay dropped.
+            if (record.get("from_is_bot")
+                    and getattr(cfg, "bot_task_board_enabled", False)
+                    and record.get("chat_id") in cfg.group_ids):
+                task = parse_agent_task(record.get("text") or "")
+                if task is not None:
+                    record["reason"] = "agent_task"
+                    record["kind"] = "agent_task"
+                    record["is_owner"] = False
+                    record["agent_task"] = task
+                    record["quiet_hours"] = in_quiet_hours(
+                        getattr(cfg, "bot_task_quiet_hours", ""))
+                    record["target_label"] = "agent-tasks"
+                    result = self.store.ingest(update_id, record)
+                    counters["duplicates" if result["duplicate"]
+                             else "queued"] += 1
+                    if not result["duplicate"] and not record["quiet_hours"]:
+                        self._signal(record)
+                    continue
+            # Group moderation (batch 7): owner-only, allowlisted
+            # group, reply-to-user (or numeric id), confirm-first.
+            _mod = parse_owner_command(record.get("text") or "",
+                                       cfg.bot_username)
+            if (_mod and _mod[0] in MOD_COMMANDS
+                    and record.get("chat_type") in ("group", "supergroup")
+                    and record.get("chat_id") in cfg.group_ids
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")):
+                result = self.store.ingest(
+                    update_id, None,
+                    drop_reason=f"instant_command{_mod[0]}")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                self._handle_mod_command(_mod[0], _mod[1], record, cfg)
                 continue
             # Delete-own-message: owner replying to a bot message with
             # /delete, delete, حذف or پاک کن (or /delete <message_id>) in
@@ -611,6 +704,59 @@ class Listener:
                 except Exception as exc:
                     log.warning("ui post failed: %s", exc)
                 continue
+            # Fast-lane small talk (batch 9, opt-in default OFF):
+            # owner-private canned greetings answered instantly, no
+            # agent wake; external API only if separately enabled +
+            # env key/URL, failure falls through to normal queue.
+            if (getattr(cfg, "fast_lane_enabled", False)
+                    and record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")
+                    and not record.get("reply_to_message_id")):
+                _fl = fast_lane_reply(record.get("text") or "")
+                if _fl is None and getattr(
+                        cfg, "fast_lane_external_enabled", False):
+                    _fl = fast_lane_external(
+                        record.get("text") or "", enabled=True)
+                if _fl:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason="fast_lane")
+                    if result["duplicate"]:
+                        counters["duplicates"] += 1
+                        continue
+                    counters["commands"] += 1
+                    try:
+                        self.client.send_message(
+                            record.get("chat_id"), _fl,
+                            reply_to_message_id=record.get("message_id"))
+                    except Exception as exc:
+                        log.warning("fast-lane reply failed: %s", exc)
+                    continue
+            # Pairing-code lock (batch 8, opt-in default OFF): when
+            # enabled, unpaired owner-private chat is not queued;
+            # /pair <code> (instant command above) pairs it.
+            if (getattr(cfg, "pairing_lock_enabled", False)
+                    and record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")
+                    and not PairingLock(self.store.dir).is_paired(
+                        record.get("chat_id"))):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="pairing_lock")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                try:
+                    self.client.send_message(
+                        record.get("chat_id"),
+                        "🔐 Pairing lock is on. Generate a code "
+                        "locally (worker.py pairing-lock new) and "
+                        "send /pair <code> here.",
+                        reply_to_message_id=record.get("message_id"))
+                except Exception as exc:
+                    log.warning("pairing notice failed: %s", exc)
+                continue
             contact = None
             if (record.get("chat_type") == "private"
                     and record.get("from_id") not in cfg.owner_ids
@@ -640,6 +786,38 @@ class Listener:
             if decision == "queue":
                 record["reason"] = reason
                 record["is_owner"] = record.get("from_id") in cfg.owner_ids
+                # Side-chat routing label + rotation/short memory +
+                # ambient context (batches 7+8).
+                _routes = RouteStore(self.store.dir)
+                _label = _routes.current(record.get("chat_id"))
+                if reason == "owner_private":
+                    _rotated = maybe_rotate(
+                        _routes, ShortMemory(self.store.dir),
+                        record.get("chat_id"),
+                        record.get("text") or record.get("caption") or "",
+                        every=getattr(cfg, "chat_rotation_messages", 0))
+                    if _rotated:
+                        _label = _rotated
+                        record["rotated_to"] = _rotated
+                    record["short_memory"] = ShortMemory(
+                        self.store.dir).recent_texts()
+                record["target_label"] = _label
+                record["side_chat"] = _label
+                _topic = (TopicLabels(self.store.dir).label_for(
+                    record.get("chat_id"),
+                    record.get("message_thread_id"))
+                    or (getattr(cfg, "topic_labels", {}) or {}).get(
+                        f"{record.get('chat_id')}:"
+                        f"{record.get('message_thread_id')}"))
+                if _topic:
+                    record["topic_label"] = _topic
+                if (getattr(cfg, "ambient_group_buffer", False)
+                        and record.get("chat_type") in ("group", "supergroup")):
+                    record["ambient_context"] = AmbientBuffer(
+                        self.store.dir,
+                        max_items=getattr(cfg, "ambient_buffer_max", 50),
+                    ).recent(record.get("chat_id"))
+
                 if reason in ("contact_request", "contact_pending",
                               "approved_contact"):
                     # Third-party content: never downloaded/inspected by
@@ -671,10 +849,25 @@ class Listener:
                                      "notice": registered["notice"]
                                      or "request"})
                 self._signal(record)
+                if (getattr(cfg, "auto_transcribe", False)
+                        and record.get("needs_transcription")
+                        and record.get("is_owner")):
+                    threading.Thread(
+                        target=self._auto_transcribe,
+                        args=(dict(record), cfg), daemon=True,
+                        name=f"transcribe-{update_id}").start()
             else:
+                if (reason == "group_not_addressed"
+                        and getattr(cfg, "ambient_group_buffer", False)
+                        and not record.get("from_is_bot")):
+                    AmbientBuffer(
+                        self.store.dir,
+                        max_items=getattr(cfg, "ambient_buffer_max", 50),
+                    ).append(record)
                 result = self.store.ingest(update_id, None, drop_reason=reason)
                 counters["duplicates" if result["duplicate"] else "dropped"] += 1
         return counters
+
 
     def _relay_owner_reply(self, record: dict, relay: dict,
                            cfg: Config) -> None:
@@ -1254,6 +1447,23 @@ class Listener:
                 self.client.send_message(chat_id, self._channels_text(),
                                          buttons=buttons)
                 return
+            if command == "/screen":
+                if not getattr(cfg, "screen_enabled", False):
+                    self.client.send_message(
+                        chat_id, "🖥️ /screen is off (screen_enabled). "
+                        "It also needs a local headless browser on "
+                        "the VM; no cloud-browser plumbing here.")
+                    return
+                url = (arg or "").strip()
+                shot = take_screenshot(
+                    url, self.store.dir / "screen" / "latest.png")
+                if shot.get("ok"):
+                    self.client.send_photo(chat_id, shot["path"],
+                                           caption=url[:200])
+                else:
+                    self.client.send_message(
+                        chat_id, f"🖥️ Screenshot failed: {shot.get('error')}")
+                return
             if command == "/delete":
                 self.client.send_message(
                     chat_id,
@@ -1261,10 +1471,21 @@ class Listener:
                     "or use /delete <message_id>.",
                     reply_to_message_id=record.get("message_id"))
                 return
+            if command in OWNER_COMMANDS:
+                self._handle_owner_command(command, arg, record, cfg)
+                return
             if command in ("/approve", "/decline", "/revoke"):
                 text = self._contact_command(command, arg, cfg)
             elif command == "/post":
-                text = self._post_command(arg)
+                oc = OwnerCommands(self.store.dir, cfg)
+                if oc.write_locked():
+                    text = oc.t("write_blocked")
+                elif getattr(cfg, "preview_confirm_writes", False) or arg.startswith("--preview "):
+                    body = arg.removeprefix("--preview ").strip()
+                    oc.set_preview({"kind": "post", "arg": body})
+                    text = oc.t("preview", body=f"/post {body}")
+                else:
+                    text = self._post_command(arg)
             else:  # pragma: no cover
                 return
             self.client.send_message(
@@ -1276,6 +1497,200 @@ class Listener:
                         exc.retry_after)
         except Exception as exc:
             log.warning("instant command %s failed: %s", command, exc)
+
+
+    def _handle_owner_command(self, command, arg, record, cfg):
+        """Gap batch 5 owner-private commands; local files only."""
+        chat_id = record.get("chat_id")
+        oc = OwnerCommands(self.store.dir, cfg)
+        arg = (arg or "").strip()
+        if command == "/ping":
+            beat = self.store.read_heartbeat() or {}
+            age = max(0, int(time.time() - float(beat.get("ts", beat.get("at", time.time()))))) if beat else -1
+            text = oc.t("pong", version=BRIDGE_VERSION, age=age,
+                        pending=self.store.summary().get("pending", 0))
+        elif command == "/version":
+            text = oc.t("version", version=BRIDGE_VERSION)
+        elif command == "/lock":
+            oc.set_write_lock(True); text = oc.t("locked")
+        elif command == "/unlock":
+            oc.set_write_lock(False); text = oc.t("unlocked")
+        elif command == "/language":
+            if arg.lower() in ("en", "fa"):
+                oc.set_language(arg.lower()); text = oc.t("lang", lang=arg.lower())
+            elif not arg:
+                text = oc.t("lang", lang=oc.language())
+            else:
+                text = oc.t("lang_bad")
+        elif command == "/today":
+            text = oc.today_text(self._load_reminders(),
+                                 self.store.summary().get("pending", 0))
+        elif command == "/goals":
+            text = oc.goals_text()
+        elif command == "/search":
+            text = oc.search_text(arg)
+        elif command == "/approvals":
+            text = oc.approvals_text()  # read-only, never approves
+        elif command == "/note":
+            if not arg:
+                text = oc.t("note_usage")
+            elif arg.lower() == "list":
+                notes = oc.notes()
+                text = ("\n".join(f"📝 {n.get('text','')[:200]}" for n in notes[-20:])
+                        if notes else oc.t("note_empty"))
+            elif arg.lower() == "clear":
+                oc.set_preview({"kind": "note_clear"})
+                text = oc.t("preview", body=f"Clear {len(oc.notes())} note(s)")
+            elif oc.write_locked():
+                text = oc.t("write_blocked")
+            elif getattr(cfg, "preview_confirm_writes", False):
+                oc.set_preview({"kind": "note_add", "text": arg})
+                text = oc.t("preview", body=f"📝 {arg}")
+            else:
+                text = oc.t("note_saved", count=oc.add_note(arg))
+        elif command == "/quiz":
+            poll = oc.quiz_poll(arg)
+            self.client.send_poll(chat_id, poll["question"], poll["options"],
+                                  is_quiz=True,
+                                  correct_option_id=poll["correct_option_id"],
+                                  explanation=poll["explanation"])
+            return
+        elif command == "/cancel-preview":
+            text = oc.t("preview_dropped") if oc.take_preview() else oc.t("preview_none")
+        elif command == "/confirm":
+            preview = oc.take_preview()
+            if not preview:
+                text = oc.t("preview_none")
+            elif oc.write_locked():
+                text = oc.t("write_blocked")
+            elif preview.get("kind") == "post":
+                text = self._post_command(preview.get("arg", ""))
+            elif preview.get("kind") == "note_add":
+                text = oc.t("note_saved", count=oc.add_note(preview.get("text", "")))
+            elif preview.get("kind") == "note_clear":
+                text = f"🗑️ Cleared {oc.clear_notes()} note(s)."
+            else:
+                text = oc.t("preview_none")
+        elif command in ("/chats", "/sessions"):
+            text = RouteStore(self.store.dir).chats_text(chat_id)
+        elif command == "/new":
+            label = RouteStore(self.store.dir).new_session(chat_id, arg)
+            text = (f"🧵 New side chat: {label}. Messages here now "
+                    f"route with target_label={label}. /main to return.")
+        elif command == "/main":
+            RouteStore(self.store.dir).switch(chat_id, "main")
+            text = "🏠 Back to main chat routing."
+        elif command in ("/summarize", "/summary"):
+            source = arg or record.get("reply_to_text") or ""
+            if not source:
+                ambient = AmbientBuffer(self.store.dir).recent(chat_id)
+                source = "\n".join(
+                    f"{r.get('from_name')}: {r.get('text')}"
+                    for r in ambient)
+            text = (summarize_text(source) if source else
+                    "Reply to a message with /summarize, or "
+                    "/summarize <text>.")
+        elif command == "/pair":
+            lock = PairingLock(self.store.dir)
+            if lock.is_paired(chat_id):
+                text = "🔐 This chat is already paired."
+            elif arg and lock.try_pair(chat_id, arg):
+                text = "🔐 Paired. Pairing lock satisfied for this chat."
+            else:
+                text = ("🔐 Pairing failed/expired. Generate a fresh "
+                        "code locally: worker.py pairing-lock new")
+        elif command in ("/keepawake", "/sleep", "/awake"):
+            if command == "/awake":
+                beat = self.store.read_heartbeat() or {}
+                age = (int(time.time() - float(beat["ts"]))
+                       if beat.get("ts") else -1)
+                text = (f"🟢 Listener heartbeat {age}s old; desired "
+                        f"mode: {keepawake_status(self.store.dir).get('mode', 'unset')}.\n"
+                        + KEEP_AWAKE_NOTE)
+            else:
+                mode = "keepawake" if command == "/keepawake" else "sleep"
+                set_keepawake(self.store.dir, mode)
+                text = f"🌙 Desired mode recorded: {mode}.\n" + KEEP_AWAKE_NOTE
+        elif command == "/console":
+            text = ("🖥️ Web console: " + (
+                f"enabled, read-only at http://127.0.0.1:"
+                f"{getattr(cfg, 'web_console_port', 8788)}/ "
+                "(localhost only — tunnel/VPN to view remotely)"
+                if getattr(cfg, "web_console_enabled", False) else
+                "disabled (config web_console_enabled). Localhost-only "
+                "read-only dashboard when enabled."))
+        elif command == "/webhook":
+            text = ("🪝 Webhook-in: " + (
+                f"enabled at http://127.0.0.1:"
+                f"{getattr(cfg, 'webhook_in_port', 8787)}/webhook "
+                "(localhost only, X-Webhook-Token from env)"
+                if getattr(cfg, "webhook_in_enabled", False) else
+                "disabled (config webhook_in_enabled + env "
+                "TG_WEBHOOK_TOKEN). Localhost-only when enabled."))
+        else:  # pragma: no cover
+            return
+        self.client.send_message(chat_id, text,
+                                 reply_to_message_id=record.get("message_id"))
+
+    def _handle_mod_command(self, command, arg, record, cfg):
+        """Owner group moderation, confirm-first (batch 7)."""
+        chat_id = record.get("chat_id")
+        mod = Moderation(self.store.dir)
+        try:
+            if command == "/cancel-mod":
+                mod.take_pending()
+                text = "🗑️ Pending moderation dropped."
+            elif command == "/confirm-mod":
+                pending = mod.take_pending()
+                if not pending or pending.get("chat_id") != chat_id:
+                    text = "Nothing waiting for /confirm-mod."
+                else:
+                    text = execute_moderation(self.client, cfg, pending)
+            else:
+                kind = command.lstrip("/")
+                user_id = record.get("reply_to_from_id")
+                seconds = 3600
+                parts = (arg or "").split()
+                for part in parts:
+                    if part.isdigit() and len(part) >= 5 and not user_id:
+                        user_id = int(part)
+                    elif part.isdigit():
+                        seconds = max(60, min(86400 * 30, int(part) * 60))
+                if not user_id:
+                    text = (f"Reply to the user's message with "
+                            f"{command} (or {command} <user_id>).")
+                elif user_id in cfg.owner_ids or user_id == cfg.bot_id:
+                    text = "⚠️ Refusing to moderate an owner/the bot."
+                elif kind == "warn":
+                    count = mod.warn(chat_id, user_id)
+                    text = (f"⚠️ Warning {count} for "
+                            f"{record.get('reply_to_from_name') or user_id}."
+                            + (" Next step could be /mute."
+                               if count >= 3 else ""))
+                else:
+                    mod.set_pending({"kind": kind, "chat_id": chat_id,
+                                     "user_id": user_id,
+                                     "seconds": seconds})
+                    text = (f"👀 Confirm: {kind} user {user_id}"
+                            + (f" for {seconds // 60} min"
+                               if kind == "mute" else "")
+                            + "? Send /confirm-mod within 2 minutes, "
+                              "or /cancel-mod.")
+            self.client.send_message(
+                chat_id, text,
+                reply_to_message_id=record.get("message_id"))
+        except tg.RateLimitError as exc:
+            log.warning("moderation stopped by 429 (retry_after=%ss)",
+                        exc.retry_after)
+        except Exception as exc:
+            log.warning("moderation %s failed: %s", command, exc)
+            try:
+                self.client.send_message(
+                    chat_id, f"⚠️ Moderation failed honestly: {exc}",
+                    reply_to_message_id=record.get("message_id"))
+            except Exception:
+                pass
+
 
     # -- quick actions / reminders / limits ---------------------------
     QUICK_PROMPTS = {
@@ -1568,6 +1983,61 @@ class Listener:
                 if result.get("was_approved")
                 else f"Contact {user_id} was not approved.")
 
+    def _handle_export_callback(self, callback, cfg):
+        """One-tap .md export: owner-private only, sends stored file."""
+        sender = (callback.get("from") or {}).get("id")
+        msg = callback.get("message") or {}
+        chat_id = (msg.get("chat") or {}).get("id")
+        try:
+            uid = int(str(callback.get("data")).rsplit(":", 1)[1])
+        except Exception:
+            uid = None
+        if sender not in cfg.owner_ids or chat_id != sender or uid is None:
+            try:
+                self.client.answer_callback_query(
+                    callback.get("id"), "Owner only 🐱")
+            except Exception:
+                pass
+            return
+        path = self.store.export_path(uid)
+        try:
+            if path is None:
+                self.client.answer_callback_query(
+                    callback.get("id"), "Export expired")
+                return
+            self.client.send_document(chat_id, str(path),
+                                      caption="📄 Reply export")
+            self.client.answer_callback_query(callback.get("id"), "Sent 📄")
+        except Exception as exc:
+            log.warning("export send failed: %s", exc)
+
+    def _auto_transcribe(self, record, cfg):
+        """Optional daemon transcription (config auto_transcribe,
+        default OFF; Persian Whisper weak — transcript is labelled
+        with its engine and agent transcription stays primary)."""
+        try:
+            media = [m for m in record.get("media") or []
+                     if m.get("kind") in ("voice", "audio", "video_note")
+                     and m.get("file_id")]
+            if not media:
+                return
+            dest_dir = Path.home() / "workspace/telegram-bridge/downloads"
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            dest = dest_dir / f"auto-{record['update_id']}.ogg"
+            self.client.download_file(str(dest),
+                                      file_id=media[0]["file_id"])
+            result = transcribe_file(
+                dest, command=getattr(cfg, "transcribe_command", ""))
+            if result.get("ok"):
+                self.store.set_transcript(
+                    record["update_id"], result["text"],
+                    result.get("engine", ""))
+            else:
+                log.warning("auto-transcribe unavailable: %s",
+                            result.get("error"))
+        except Exception as exc:
+            log.warning("auto-transcribe failed: %s", exc)
+
     def _signal(self, record: dict) -> None:
         """👀 reaction + typing keeper. Best-effort, never blocks ingest."""
         # Group discovery: never signal in a non-allowlisted group.
@@ -1599,8 +2069,11 @@ class Listener:
             return
         if message_id is None:
             return
+        _t0 = time.time()
         try:
             self.client.set_reaction(chat_id, message_id, "👀")
+            self.store.record_latency(
+                "ack_reaction_ms", (time.time() - _t0) * 1000)
         except tg.RateLimitError as exc:
             log.warning("reaction stopped by 429 (retry_after=%ss)",
                         exc.retry_after)
@@ -1656,7 +2129,9 @@ class Listener:
             offset=offset, timeout=cfg.poll_timeout,
             allowed_updates=["message", "callback_query", "channel_post",
                              "inline_query", "chosen_inline_result",
-                             "guest_message"])
+                             "guest_message", "poll", "poll_answer",
+                             "message_reaction",
+                             "message_reaction_count"])
         self.last_poll_ok = time.time()
         self.last_error = None
         counters = self.process_updates(updates)
@@ -1675,7 +2150,9 @@ class Listener:
                     allowed_updates=["message", "callback_query",
                                      "channel_post", "inline_query",
                                      "chosen_inline_result",
-                                     "guest_message"])
+                                     "guest_message", "poll",
+                                     "poll_answer", "message_reaction",
+                                     "message_reaction_count"])
                 if not updates:
                     break
                 for update in updates:
@@ -1700,6 +2177,27 @@ class Listener:
         self.start_heartbeat_thread(interval=15.0)
         threading.Thread(target=self._reminder_loop, name="reminders",
                          daemon=True).start()
+        # Optional localhost servers (batches 7+8, default OFF).
+        try:
+            _cfg = self.config_loader()
+            if getattr(_cfg, "webhook_in_enabled", False):
+                _srv = serve_localhost(
+                    make_webhook_handler(self.store),
+                    getattr(_cfg, "webhook_in_port", 8787))
+                threading.Thread(target=_srv.serve_forever,
+                                 name="webhook-in", daemon=True).start()
+                log.info("webhook-in on 127.0.0.1:%s",
+                         getattr(_cfg, "webhook_in_port", 8787))
+            if getattr(_cfg, "web_console_enabled", False):
+                _srv = serve_localhost(
+                    make_console_handler(self.store, _cfg),
+                    getattr(_cfg, "web_console_port", 8788))
+                threading.Thread(target=_srv.serve_forever,
+                                 name="web-console", daemon=True).start()
+                log.info("web console on 127.0.0.1:%s",
+                         getattr(_cfg, "web_console_port", 8788))
+        except Exception as exc:
+            log.warning("optional localhost server failed: %s", exc)
         log.info("listener started (pid=%s, offset=%s)",
                  os.getpid(), self.store.offset())
         while not self.stop_event.is_set():

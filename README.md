@@ -442,7 +442,7 @@ Voice is on request only, never the default reply mode.
 
 ## Tests
 
-Offline, no network, no token — 145 tests:
+Offline, no network, no token — 212 tests:
 
 ```bash
 python3 -m unittest discover -s tests
@@ -525,3 +525,127 @@ in secure storage, set `mtproto_enabled: true`, install Telethon in a
 separate venv, then run `connect` and enter phone + login code (+ 2FA)
 yourself. To disconnect: set `mtproto_enabled: false` and delete the
 session file (and revoke the session in Telegram Settings → Devices).
+
+## Rich messages, polls, reactions, albums (2026-12-30)
+
+- **Rich Messages + auto-RTL**: structured replies (headings, tables,
+  code fences, spoilers, math) try `sendRichMessage` (markdown, up to
+  32768 chars, `is_rtl` auto-detected for Persian/Arabic/Hebrew) and
+  fall back to HTML/plain `sendMessage` if unsupported — never on 429.
+  Toggles: `rich_messages`, `auto_rtl` in config (default on);
+  `worker.py reply --rich/--no-rich`, `tg.py send-rich` /
+  `send-message --rich --auto-rtl`. Live rich rendering is unverified
+  until tested in a real chat; fallback covers plain bots.
+- **Code-fence-aware splitter**: long replies never split inside a
+  ``` fence without closing/reopening it (language tag preserved).
+- **Polls/quiz** create + stop, vote updates queued (`poll`,
+  `poll_answer`); **location/venue/dice/contact** send; **pin/unpin/
+  copy**; via `tg.py send-poll|stop-poll|send-location|send-venue|
+  send-dice|send-contact|pin-message|unpin-message|unpin-all|
+  copy-message` and `worker.py send-poll` (+ JSON-kwargs variants).
+  Owner-requested only.
+- **Reactions received** queued (`message_reaction`,
+  `message_reaction_count`) for owner private + allowlisted groups
+  only; strangers/unknown groups dropped. Telegram only sends these
+  where the bot can see them (admin in groups).
+- **Albums**: incoming media groups coalesce into ONE queue record
+  (`album` list, all parts); outgoing `send-media-group` (2-10
+  file_id/URL items) via tg.py/worker.
+- Ideas inspired by AZiPA, bni016, z1010223zero-pixel,
+  smallmonk67-gif, morinohikari Muse bridges (MIT/MPL) — own code,
+  no third-party code copied.
+
+## Doctor, latency, video frames, transcription, streaming, export
+`worker.py doctor [--json]` offline health checks with fix hints;
+`worker.py latency` ack/reply p50/p95 from state/latency.jsonl
+(keep-alive HTTP). `worker.py video-frames --input --out-dir
+--count` extracts frames with ffmpeg. Auto-transcription is an
+optional daemon toggle (`auto_transcribe`, default off;
+`transcribe_command` with `{file}` placeholder) — local Whisper is
+weak for Persian, so transcripts are engine-labelled and manual
+transcription stays primary. Streaming replies (`reply --stream`)
+send then progressively edit (≤8 edits, ≥1.2s apart, 429 stops).
+Long owner-private replies get a one-tap 📄 Export .md button
+(`export_buttons` config); tapping sends the stored file, owner-only.
+212 tests.
+
+## Owner commands (batch 5) + repo polish (batch 6) — 2026-12-30
+
+Owner-private instant commands (local files only, no agent wake):
+`/today` (local reminders/notes, no calendar — honest), `/goals`
+(workspace goals), `/search <words>` (conversation/memory files),
+`/lock`/`/unlock` (write-pause: worker replies/posts/notes pause,
+reads + instant commands still work; `reply --override-lock`),
+`/quiz` (local quiz poll), `/note <text>|list|clear`,
+`/version`, `/ping`, `/language en|fa`, and `/approvals` — a
+**read-only** mirror that never approves/denies/pays in Telegram
+(app approvals stay in the app). Preview-confirm writes:
+`preview_confirm_writes` config, `/post --preview`, `/note clear`,
+`/confirm`, `/cancel-preview`, `worker.py reply --preview`.
+Ideas adapted from mohtagtry-create/SPARKY-CR/z1010 bridges (MIT,
+credited); own implementation in `owner_commands.py`.
+Config: `language`, `timezone`, `goals_dir`, `search_paths`.
+
+Repo polish: GitHub Actions CI (offline tests + basic secret scan),
+CHANGELOG/SECURITY/CONTRIBUTING, `update.sh` (dry-run default;
+`--apply` = backup without state/local.json + tests + rollback on
+failure), failure-injection tests (corrupt state, 429, send failure
+not marked handled). 212 tests.
+
+## Gap batches 7+8 (2026-12-30)
+Side-chat routing: `/chats`/`/sessions`, `/new <name>`, `/main`
+(owner-private); queue records carry `target_label`/`side_chat`.
+Honest limit: labels route records for the agent/hook; the bridge
+cannot create Muse side chats. Webhook-in (opt-in
+`webhook_in_enabled`, localhost only, `X-Webhook-Token` from env
+`TG_WEBHOOK_TOKEN`, never config): POST /webhook queues
+`kind=webhook_in`. Group moderation (owner-only, allowlisted group,
+reply-to-user): `/warn`, `/mute [minutes]`, `/unmute`, `/kick`,
+confirm-first via `/confirm-mod`/`/cancel-mod`; needs bot admin
+restrict rights, failures honest. `/summarize` reply-to-message
+extractive local summary. Ambient group buffer opt-in
+(`ambient_group_buffer`, default OFF; unaddressed group text stored
+locally capped, attached as `ambient_context` — enable only with
+group knowledge).
+Pairing-code lock opt-in (`pairing_lock_enabled`, default OFF;
+`worker.py pairing-lock new` code shown locally only, hashed,
+`/pair <code>`). Chat rotation (`chat_rotation_messages`, 0=off)
++ short memory snippets on records. Bot-to-bot task board opt-in
+(`bot_task_board_enabled`): `[AGENT-TASK]` from other bots in
+allowlisted groups queues, `bot_task_quiet_hours` e.g. "23-7"
+flags/defers signalling. Web console opt-in
+(`web_console_enabled`, localhost read-only dashboard +
+/api/stats, quota-ish stats, no actions/secrets).
+`/keepawake`/`/sleep`/`/awake`: desired mode + heartbeat, honest
+VM-sleep limits. Ideas adapted from mohtagtry-create,
+ncholis/muse-ranch, abolfazlkakavand, Code-Hex/MuseKnock, z1010
+(MIT where stated, credited); own code in `gap78.py`. 212 tests.
+
+## Gap batch 9 — final (2026-12-30)
+Fast-lane small talk opt-in (`fast_lane_enabled`, default OFF):
+owner-private canned greetings (EN/FA) answered instantly without
+waking the agent; anything else queues normally. External
+small-talk API only with `fast_lane_external_enabled` AND env
+`TG_FAST_LANE_API_KEY`+`TG_FAST_LANE_API_URL` (key never in
+config/files; greeting text leaves the VM to that endpoint;
+failure falls through to the agent queue). Stickers: received
+sticker emoji/set_name/animated/video preserved on records;
+`tg.py send-sticker`/`get-sticker-set`, `worker.py send-sticker`
+(tracked for delete-all). `/screen <url>` opt-in
+(`screen_enabled`, default OFF): local headless
+chromium/firefox/wkhtmltoimage screenshot if installed, else an
+honest stub error — no cloud-browser/Gadget plumbing. Memory
+sync local file: `worker.py memory-export --out f.json` /
+`memory-import --in f.json` (notes/short-memory/routes/topic
+labels only; never config/tokens/queue/contacts). Multi-bot:
+`multi_bot_enabled`/`second_bot_username` placeholder +
+`worker.py multi-bot-status` (second bot needs its own vault
+credential + listener; nothing runs from the flag, token env-only
+presence check). Topic-per-account labels:
+`worker.py topic-label --chat-id --thread-id --label x` or config
+`topic_labels` {"chat:thread": "label"}; records carry
+`topic_label` (labels only — cannot switch Muse accounts).
+Docker: `Dockerfile` + `docker-compose.yml` + `.dockerignore`
+(token via runtime env only, config/state volumes). Ideas adapted
+from mohtagtry-create, niparato, z1010, znc15 (MIT where stated,
+credited); own code in `gap9.py`. 212 tests.

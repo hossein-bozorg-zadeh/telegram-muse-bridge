@@ -28,6 +28,8 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -69,6 +71,51 @@ class Config:
             str(k): dict(v) for k, v in (data.get("chat_limits") or {}).items()
             if isinstance(v, dict)}
         self.voice_reply = bool(data.get("voice_reply", False))
+        # Rich Messages + auto-RTL (gap batch 1, 2026-12-30): try
+        # sendRichMessage for structured replies, fall back HTML/plain.
+        self.rich_messages = bool(data.get("rich_messages", True))
+        self.auto_rtl = bool(data.get("auto_rtl", True))
+        # Gap batch 3+4: auto-transcribe OFF by default (Persian Whisper
+        # tiny/base garble; agent transcription stays primary).
+        self.auto_transcribe = bool(data.get("auto_transcribe", False))
+        self.transcribe_command = str(data.get("transcribe_command") or "")
+        self.export_buttons = bool(data.get("export_buttons", True))
+        self.streaming_replies = bool(data.get("streaming_replies", False))
+        # Gap batch 5: owner commands / preview-confirm / lock.
+        self.preview_confirm_writes = bool(data.get("preview_confirm_writes", False))
+        self.language = str(data.get("language") or "en").lower()
+        self.timezone = str(data.get("timezone") or "Asia/Tehran")
+        self.goals_dir = str(data.get("goals_dir") or "")
+        self.search_paths = [str(x) for x in data.get("search_paths", [])]
+        # Gap batches 7+8: all opt-in, default OFF (see gap78.py).
+        self.ambient_group_buffer = bool(
+            data.get("ambient_group_buffer", False))
+        self.ambient_buffer_max = int(data.get("ambient_buffer_max", 50))
+        self.webhook_in_enabled = bool(data.get("webhook_in_enabled", False))
+        self.webhook_in_port = int(data.get("webhook_in_port", 8787))
+        self.web_console_enabled = bool(
+            data.get("web_console_enabled", False))
+        self.web_console_port = int(data.get("web_console_port", 8788))
+        self.pairing_lock_enabled = bool(
+            data.get("pairing_lock_enabled", False))
+        self.chat_rotation_messages = int(
+            data.get("chat_rotation_messages", 0))
+        self.bot_task_board_enabled = bool(
+            data.get("bot_task_board_enabled", False))
+        self.bot_task_quiet_hours = str(
+            data.get("bot_task_quiet_hours") or "")
+        # Gap batch 9 (final): all opt-in/default-off. Fast-lane
+        # external API additionally needs env key+URL (never config).
+        self.fast_lane_enabled = bool(data.get("fast_lane_enabled", False))
+        self.fast_lane_external_enabled = bool(
+            data.get("fast_lane_external_enabled", False))
+        self.screen_enabled = bool(data.get("screen_enabled", False))
+        self.multi_bot_enabled = bool(data.get("multi_bot_enabled", False))
+        self.second_bot_username = str(
+            data.get("second_bot_username") or "").lstrip("@")
+        self.topic_labels = {
+            str(k): str(v) for k, v in
+            (data.get("topic_labels") or {}).items()}
         # Optional MTProto (personal account): disabled by default.
         # api_id/api_hash are NEVER config values; env/secure storage only.
         self.mtproto_enabled = bool(data.get("mtproto_enabled", False))
@@ -108,7 +155,18 @@ class Config:
             "chat_contact_ids": self.chat_contact_ids,
             "chat_limits": self.chat_limits,
             "voice_reply": self.voice_reply,
+            "rich_messages": self.rich_messages,
+            "auto_rtl": self.auto_rtl,
+            "auto_transcribe": self.auto_transcribe,
+            "export_buttons": self.export_buttons,
+            "streaming_replies": self.streaming_replies,
             "mtproto_enabled": self.mtproto_enabled,
+            "ambient_group_buffer": self.ambient_group_buffer,
+            "webhook_in_enabled": self.webhook_in_enabled,
+            "web_console_enabled": self.web_console_enabled,
+            "pairing_lock_enabled": self.pairing_lock_enabled,
+            "chat_rotation_messages": self.chat_rotation_messages,
+            "bot_task_board_enabled": self.bot_task_board_enabled,
             "voice_engine_fa": self.voice_engine_fa,
             "music_channel_ids": self.music_channel_ids,
             "bot_username": self.bot_username,
@@ -292,7 +350,7 @@ def _media_entries(message: dict) -> list[dict]:
             entry = {"kind": kind}
             for key in ("file_id", "file_unique_id", "file_size", "mime_type",
                         "file_name", "width", "height", "duration",
-                        "performer", "title", "emoji", "is_animated",
+                        "performer", "title", "emoji", "set_name", "is_animated",
                         "is_video"):
                 if value.get(key) is not None:
                     entry[key] = value[key]
@@ -381,13 +439,196 @@ def normalize_update(update: dict, *, received_at: float | None = None) -> dict 
         "entities": entities,
         "reply_to_message_id": reply.get("message_id"),
         "reply_to_from_id": reply_from.get("id"),
+        "reply_to_from_name": " ".join(
+            x for x in (reply_from.get("first_name"),
+                        reply_from.get("last_name")) if x) or None,
+        "reply_to_text": (reply.get("text") or reply.get("caption")
+                          or "")[:4000],
         "media": _media_entries(message),
         # Agent-side follow-ups (filled by policy, not the listener):
         "needs_download": bool(_media_entries(message)),
         "needs_transcription": any(
             m["kind"] in ("voice", "audio", "video_note")
             for m in _media_entries(message)),
+        "media_group_id": message.get("media_group_id"),
+        "album": [{"message_id": m.get("message_id"),
+                   "caption": m.get("caption") or "",
+                   "media": _media_entries(m)}
+                  for m in (message.get("_album_messages") or [])],
+        "poll": ({"id": message["poll"].get("id"),
+                  "question": message["poll"].get("question"),
+                  "options": [o.get("text") for o in
+                              message["poll"].get("options") or []],
+                  "type": message["poll"].get("type"),
+                  "is_closed": message["poll"].get("is_closed")}
+                 if isinstance(message.get("poll"), dict) else None),
+        "location": message.get("location"),
+        "venue": message.get("venue"),
+        "dice": message.get("dice"),
+        "contact": message.get("contact"),
     }
+
+
+def coalesce_album_updates(updates: list[dict]) -> list[dict]:
+    """Merge album (media_group_id) messages in one batch into one update.
+
+    First message carries ``_album_messages`` (all parts); later parts are
+    marked ``_album_merged`` so the listener ingests them as dropped
+    (offset/dedupe intact) and queues ONE record for the whole album.
+    Inspired by AZiPA/muse-telegram-bridge (MPL-2.0) album coalescing —
+    idea only, own code.
+    """
+    groups: dict = {}
+    out = []
+    for update in updates:
+        msg = update.get("message") if isinstance(update, dict) else None
+        gid = msg.get("media_group_id") if isinstance(msg, dict) else None
+        if not gid:
+            out.append(update)
+            continue
+        chat_id = (msg.get("chat") or {}).get("id")
+        key = (chat_id, gid)
+        if key not in groups:
+            first = dict(update)
+            first_msg = dict(msg)
+            first_msg["_album_messages"] = [msg]
+            first["message"] = first_msg
+            groups[key] = first
+            out.append(first)
+        else:
+            groups[key]["message"]["_album_messages"].append(msg)
+            merged = dict(update)
+            merged["_album_merged"] = True
+            out.append(merged)
+    return out
+
+
+def _reaction_list(value) -> list:
+    out = []
+    for r in value or []:
+        if isinstance(r, dict):
+            out.append(r.get("emoji") or r.get("custom_emoji_id")
+                       or r.get("type"))
+    return [x for x in out if x]
+
+
+def normalize_reaction_update(update: dict, *,
+                              received_at: float | None = None) -> dict | None:
+    """message_reaction / message_reaction_count -> queue record."""
+    mr = update.get("message_reaction")
+    if isinstance(mr, dict):
+        chat, sender = mr.get("chat") or {}, mr.get("user") or {}
+        new = _reaction_list(mr.get("new_reaction"))
+        old = _reaction_list(mr.get("old_reaction"))
+        return {
+            "update_id": update.get("update_id"),
+            "received_at": received_at if received_at is not None else time.time(),
+            "kind": "reaction", "reason": "reaction",
+            "message_id": mr.get("message_id"), "message_thread_id": None,
+            "date": mr.get("date"), "chat_id": chat.get("id"),
+            "chat_type": chat.get("type"), "chat_title": chat.get("title"),
+            "from_id": sender.get("id"),
+            "from_username": sender.get("username"),
+            "from_name": " ".join(x for x in (sender.get("first_name"),
+                                    sender.get("last_name")) if x) or None,
+            "from_is_bot": bool(sender.get("is_bot")),
+            "text": f"[reaction] {' '.join(new) or '(removed)'}"
+                    + (f" (was {' '.join(old)})" if old else ""),
+            "caption": "", "entities": [], "media": [],
+            "reactions_new": new, "reactions_old": old,
+            "needs_download": False, "needs_transcription": False,
+        }
+    mrc = update.get("message_reaction_count")
+    if isinstance(mrc, dict):
+        chat = mrc.get("chat") or {}
+        counts = [{"emoji": (c.get("type") or {}).get("emoji"),
+                   "total": c.get("total_count")}
+                  for c in mrc.get("reactions") or []]
+        return {
+            "update_id": update.get("update_id"),
+            "received_at": received_at if received_at is not None else time.time(),
+            "kind": "reaction_count", "reason": "reaction_count",
+            "message_id": mrc.get("message_id"), "message_thread_id": None,
+            "date": mrc.get("date"), "chat_id": chat.get("id"),
+            "chat_type": chat.get("type"), "chat_title": chat.get("title"),
+            "from_id": None, "from_username": None, "from_name": None,
+            "from_is_bot": False,
+            "text": "[reaction_count] " + ", ".join(
+                f"{c['emoji']}×{c['total']}" for c in counts),
+            "caption": "", "entities": [], "media": [],
+            "reaction_counts": counts,
+            "needs_download": False, "needs_transcription": False,
+        }
+    return None
+
+
+def normalize_poll_update(update: dict, *,
+                          received_at: float | None = None) -> dict | None:
+    """poll (state change) / poll_answer (vote) -> queue record."""
+    pa = update.get("poll_answer")
+    if isinstance(pa, dict):
+        sender = pa.get("user") or {}
+        return {
+            "update_id": update.get("update_id"),
+            "received_at": received_at if received_at is not None else time.time(),
+            "kind": "poll_answer", "reason": "poll_answer",
+            "message_id": None, "message_thread_id": None, "date": None,
+            "chat_id": None, "chat_type": "poll", "chat_title": None,
+            "from_id": sender.get("id"),
+            "from_username": sender.get("username"),
+            "from_name": " ".join(x for x in (sender.get("first_name"),
+                                    sender.get("last_name")) if x) or None,
+            "from_is_bot": bool(sender.get("is_bot")),
+            "text": f"[poll_answer] poll={pa.get('poll_id')} "
+                    f"options={pa.get('option_ids')}",
+            "caption": "", "entities": [], "media": [],
+            "poll_id": pa.get("poll_id"),
+            "option_ids": pa.get("option_ids") or [],
+            "needs_download": False, "needs_transcription": False,
+        }
+    poll = update.get("poll")
+    if isinstance(poll, dict):
+        return {
+            "update_id": update.get("update_id"),
+            "received_at": received_at if received_at is not None else time.time(),
+            "kind": "poll", "reason": "poll",
+            "message_id": None, "message_thread_id": None, "date": None,
+            "chat_id": None, "chat_type": "poll", "chat_title": None,
+            "from_id": None, "from_username": None, "from_name": None,
+            "from_is_bot": False,
+            "text": f"[poll] {poll.get('question')} "
+                    f"votes={poll.get('total_voter_count')} "
+                    f"closed={poll.get('is_closed')}",
+            "caption": "", "entities": [], "media": [],
+            "poll_id": poll.get("id"),
+            "needs_download": False, "needs_transcription": False,
+        }
+    return None
+
+
+def event_decision(record: dict, cfg: Config) -> tuple[str, str]:
+    """Reactions/poll votes queue only for owner / allowlisted groups.
+
+    Poll state + anonymous counts carry no chat/sender: queue only when
+    they concern a poll the bot sent (tracked poll ids are agent-side);
+    here they queue as low-signal events the agent may ignore — but
+    never for bots, and reaction events from strangers in unknown
+    groups are dropped.
+    """
+    if record.get("from_is_bot"):
+        return "drop", "event_sender_is_bot"
+    kind = record.get("kind")
+    if kind in ("poll", "poll_answer"):
+        # Votes on bot polls: owner votes queue; others queue too (poll
+        # results are the point) but carry no authority (is_owner flag).
+        return "queue", kind
+    if record.get("chat_type") == "private":
+        return ("queue", kind) if record.get("from_id") in cfg.owner_ids \
+            else ("drop", "reaction_not_owner")
+    if record.get("chat_id") in cfg.group_ids:
+        return "queue", kind
+    return "drop", "reaction_chat_not_allowlisted"
+
 
 
 def normalize_chosen_inline_result(update: dict, *,
@@ -665,6 +906,8 @@ class QueueStore:
         self.contacts_path = self.dir / "contacts.json"
         self.relay_path = self.dir / "relay.json"
         self.sent_messages_path = self.dir / "sent_messages.jsonl"
+        self.latency_path = self.dir / "latency.jsonl"
+        self.exports_dir = self.dir / "exports"
         self._thread_lock = threading.Lock()
 
     # -- locking / IO helpers ------------------------------------------
@@ -1060,6 +1303,101 @@ class QueueStore:
         with self._locked():
             info = self._load_state()["statuses"].get(str(update_id))
             return info.get("status") if info else None
+
+    def record_latency(self, event: str, ms: float) -> None:
+        """Append a latency sample (capped); never raises."""
+        try:
+            with self._locked():
+                fd = os.open(self.latency_path,
+                             os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+                try:
+                    os.write(fd, (json.dumps(
+                        {"event": str(event)[:40], "ms": round(float(ms), 1),
+                         "ts": time.time()}) + "\n").encode())
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+                if self.latency_path.stat().st_size > 512 * 1024:
+                    lines = self.latency_path.read_text(
+                        encoding="utf-8").splitlines()[-2000:]
+                    self.latency_path.write_text(
+                        "\n".join(lines) + "\n", encoding="utf-8")
+                    os.chmod(self.latency_path, 0o600)
+        except Exception:
+            pass
+
+    def latency_stats(self) -> dict:
+        samples: dict[str, list[float]] = {}
+        try:
+            lines = self.latency_path.read_text(
+                encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            try:
+                item = json.loads(line)
+                samples.setdefault(str(item["event"]), []).append(
+                    float(item["ms"]))
+            except Exception:
+                continue
+        out = {}
+        for event, values in sorted(samples.items()):
+            values.sort()
+            def pct(q):
+                return values[min(len(values) - 1,
+                                  int(q * len(values)))]
+            out[event] = {"count": len(values), "p50_ms": pct(0.5),
+                          "p95_ms": pct(0.95), "max_ms": values[-1]}
+        return out
+
+    def set_transcript(self, update_id: int, text: str,
+                       engine: str = "") -> bool:
+        """Attach an auto-transcript to a queued record (append-only
+        queue: rewrite that record's line under lock)."""
+        with self._locked():
+            records = self._read_queue()
+            found = False
+            for record in records:
+                if record.get("update_id") == update_id:
+                    record["transcript"] = str(text)[:8000]
+                    record["transcript_engine"] = str(engine)[:80]
+                    record["needs_transcription"] = False
+                    found = True
+            if not found:
+                return False
+            tmp = self.queue_path.with_name(
+                self.queue_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                for record in records:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+                fh.flush(); os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.queue_path)
+            self._fsync_dir()
+            return True
+
+    def save_export(self, update_id: int, text: str) -> Path:
+        self.exports_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.exports_dir, 0o700)
+        except OSError:
+            pass
+        path = self.exports_dir / f"reply-{int(update_id)}.md"
+        fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, str(text).encode("utf-8")); os.fsync(fd)
+        finally:
+            os.close(fd)
+        # keep newest 100 exports
+        files = sorted(self.exports_dir.glob("reply-*.md"),
+                       key=lambda f: f.stat().st_mtime)
+        for old in files[:-100]:
+            old.unlink(missing_ok=True)
+        return path
+
+    def export_path(self, update_id: int) -> Path | None:
+        path = self.exports_dir / f"reply-{int(update_id)}.md"
+        return path if path.is_file() else None
 
     def summary(self) -> dict:
         with self._locked():
@@ -2179,7 +2517,10 @@ class TrackedClient:
     """
 
     _SEND_METHODS = ("send_message", "send_photo", "send_document",
-                     "send_voice", "forward_message")
+                     "send_voice", "forward_message", "send_rich_message",
+                     "send_poll", "send_location", "send_venue",
+                     "send_dice", "send_contact", "send_sticker", "copy_message",
+                     "copy_messages", "send_media_group")
 
     def __init__(self, client, store):
         object.__setattr__(self, "_client", client)
@@ -2217,8 +2558,172 @@ class TrackedClient:
     def forward_message(self, chat_id, *args, **kwargs):
         return self._send("forward_message", chat_id, args, kwargs)
 
+    def send_rich_message(self, chat_id, *args, **kwargs):
+        return self._send("send_rich_message", chat_id, args, kwargs)
+
+    def send_poll(self, chat_id, *args, **kwargs):
+        return self._send("send_poll", chat_id, args, kwargs)
+
+    def send_location(self, chat_id, *args, **kwargs):
+        return self._send("send_location", chat_id, args, kwargs)
+
+    def send_venue(self, chat_id, *args, **kwargs):
+        return self._send("send_venue", chat_id, args, kwargs)
+
+    def send_dice(self, chat_id, *args, **kwargs):
+        return self._send("send_dice", chat_id, args, kwargs)
+
+    def send_contact(self, chat_id, *args, **kwargs):
+        return self._send("send_contact", chat_id, args, kwargs)
+
+    def send_sticker(self, chat_id, *args, **kwargs):
+        return self._send("send_sticker", chat_id, args, kwargs)
+
+    def copy_message(self, chat_id, *args, **kwargs):
+        return self._send("copy_message", chat_id, args, kwargs)
+
+    def copy_messages(self, chat_id, *args, **kwargs):
+        return self._send("copy_messages", chat_id, args, kwargs)
+
+    def send_media_group(self, chat_id, *args, **kwargs):
+        return self._send("send_media_group", chat_id, args, kwargs)
+
     def delete_message(self, chat_id, message_id):
         result = self._client.delete_message(chat_id, message_id)
         if result:
             self._store.forget_sent_messages(chat_id, [message_id])
         return result
+
+
+# -- gap batch 3+4: doctor, latency, video frames, transcription --------
+def doctor_report(cfg: Config, store: QueueStore | None = None,
+                  *, now: float | None = None) -> dict:
+    """Offline diagnosis with fix hints. No network, no secrets."""
+    now = time.time() if now is None else now
+    store = store or QueueStore(cfg.state_dir)
+    checks = []
+    def add(name, ok, detail, fix=""):
+        checks.append({"name": name, "ok": bool(ok), "detail": detail,
+                       "fix": fix if not ok else ""})
+    add("owners", bool(cfg.owner_ids), f"{len(cfg.owner_ids)} owner(s)",
+        "set owner_ids in local.json (pairing flow for first owner)")
+    add("bot_username", bool(cfg.bot_username), cfg.bot_username or "unset",
+        "set bot_username in local.json")
+    add("state_dir", cfg.state_dir.is_dir(), str(cfg.state_dir),
+        "create state dir / fix state_dir in config")
+    if cfg.path and cfg.path.is_file():
+        mode = oct(cfg.path.stat().st_mode & 0o777)
+        add("config_perms", (cfg.path.stat().st_mode & 0o077) == 0, mode,
+            "chmod 600 local.json")
+    hb = store.read_heartbeat() if hasattr(store, "read_heartbeat") else None
+    age = (now - hb["ts"]) if hb and hb.get("ts") else None
+    add("heartbeat", age is not None and age <= 90,
+        f"age={age:.0f}s" if age is not None else "missing",
+        "restart listener: bash systemd/install.sh --apply + systemctl restart")
+    summary = store.summary()
+    pending = summary["counts"].get("pending", 0)
+    add("queue", pending < 100, f"counts={summary['counts']}",
+        "check hook/agent; worker.py list-pending")
+    add("ffmpeg", bool(shutil.which("ffmpeg")),
+        shutil.which("ffmpeg") or "not found",
+        "install ffmpeg (voice/video frames need it)")
+    add("mtproto_disabled_or_intended", True,
+        f"mtproto_enabled={cfg.mtproto_enabled}")
+    add("auto_transcribe", True,
+        f"auto_transcribe={cfg.auto_transcribe} "
+        f"(Persian Whisper weak; off is recommended)")
+    add("rich_messages", True, f"rich={cfg.rich_messages} rtl={cfg.auto_rtl}")
+    latency = store.latency_stats()
+    ok = all(c["ok"] for c in checks)
+    return {"ok": ok, "checks": checks, "queue": summary,
+            "latency": latency,
+            "heartbeat_age_seconds": age}
+
+
+def stream_chunks(text: str, *, size: int = 800,
+                  max_chunks: int = 8) -> list[str]:
+    """Progressive prefixes for streaming edits (rate-limit guard:
+    at most max_chunks edits, each a growing prefix <=4096)."""
+    text = text.strip()
+    if len(text) <= size:
+        return [text]
+    chunks, pos = [], 0
+    while pos < len(text) and len(chunks) < max_chunks - 1:
+        cut = text.rfind("\n", pos, pos + size)
+        if cut <= pos:
+            cut = pos + size
+        pos = cut
+        chunks.append(text[:pos].rstrip() + " …")
+    chunks.append(text[:4096])
+    return [c for c in chunks if c]
+
+
+def extract_video_frames(input_path, out_dir, *, count: int = 4,
+                         runner=None) -> dict:
+    """Extract up to count frames via ffmpeg thumbnail filter."""
+    src, out = Path(input_path), Path(out_dir)
+    if not src.is_file():
+        return {"ok": False, "error": f"input not found: {src}"}
+    if not shutil.which("ffmpeg"):
+        return {"ok": False, "error": "ffmpeg not found"}
+    count = max(1, min(int(count), 12))
+    out.mkdir(parents=True, exist_ok=True)
+    pattern = out / (src.stem + "-frame-%02d.jpg")
+    argv = ["ffmpeg", "-y", "-i", str(src), "-vf",
+            "fps=1,scale=640:-1", "-frames:v", str(count),
+            "-fps_mode", "vfr", str(pattern)]
+    run = runner or (lambda a: subprocess.run(
+        a, capture_output=True, text=True, timeout=120))
+    try:
+        proc = run(argv)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:300]}
+    if getattr(proc, "returncode", 1) != 0:
+        return {"ok": False,
+                "error": (getattr(proc, "stderr", "") or "")[-300:]}
+    frames = sorted(str(f) for f in out.glob(src.stem + "-frame-*.jpg"))
+    return {"ok": bool(frames), "frames": frames,
+            "error": None if frames else "no frames extracted"}
+
+
+def transcribe_file(path, *, command: str = "", language: str = "",
+                    runner=None) -> dict:
+    """Transcribe via configured external command ({file} placeholder)
+    or local Whisper venv if present. Honest unavailable otherwise.
+    Persian Whisper tiny/base garble — caller must label unverified."""
+    src = Path(path)
+    if not src.is_file():
+        return {"ok": False, "error": f"file not found: {src}"}
+    cmd = command or os.environ.get("TG_TRANSCRIBE_COMMAND", "")
+    if cmd:
+        argv = [a.replace("{file}", str(src)).replace(
+            "{language}", language or "fa") for a in cmd.split()]
+        engine = "configured-command"
+    else:
+        whisper = Path.home() / "workspace/repo-tests/whisper-venv/bin/whisper"
+        if not whisper.is_file():
+            return {"ok": False, "error":
+                    "no transcription engine configured "
+                    "(set transcribe_command / TG_TRANSCRIBE_COMMAND); "
+                    "agent transcription remains primary"}
+        argv = [str(whisper), str(src), "--model", "base",
+                "--output_format", "txt", "--output_dir", str(src.parent)]
+        if language:
+            argv += ["--language", language]
+        engine = "whisper-base (Persian weak, unverified)"
+    run = runner or (lambda a: subprocess.run(
+        a, capture_output=True, text=True, timeout=600))
+    try:
+        proc = run(argv)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:300]}
+    if getattr(proc, "returncode", 1) != 0:
+        return {"ok": False,
+                "error": (getattr(proc, "stderr", "") or "")[-300:]}
+    text = (getattr(proc, "stdout", "") or "").strip()
+    if not text:
+        txt = src.with_suffix(".txt")
+        if txt.is_file():
+            text = txt.read_text(encoding="utf-8", errors="replace").strip()
+    return {"ok": bool(text), "text": text, "engine": engine,
+            "error": None if text else "empty transcript"}
