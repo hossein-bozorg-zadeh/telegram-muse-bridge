@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approvals</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>body{font-family:system-ui;margin:16px}button{margin:4px}
+.card{border:1px solid #8884;border-radius:12px;padding:12px;margin:8px 0}
+.muted{opacity:.7;font-size:.9em}</style></head>
+<body><h2>🐱 Approvals</h2>
+<p class="muted">Read-only mirror. Decisions stay in the Muse app
+unless the owner explicitly enables Mini App decisions — and even
+then they never bypass app approvals.</p>
+<div id="list">Loading…</div>
+<script>
+const tg = window.Telegram && window.Telegram.WebApp;
+if (tg) tg.ready();
+// Decide buttons appear only with ?decide=1 (owner opt-in) and only
+// queue a request via sendData; the bridge refuses by default.
+const decide = new URLSearchParams(location.search).get("decide") === "1";
+fetch("approvals.json").then(r => r.ok ? r.json() : [])
+ .catch(() => []).then(items => {
+  const el = document.getElementById("list");
+  if (!items.length) { el.textContent = "No pending approvals."; return; }
+  el.innerHTML = "";
+  for (const it of items) {
+    const d = document.createElement("div"); d.className = "card";
+    d.textContent = (it.title || it.id || "Approval") +
+      (it.detail ? " — " + it.detail : "");
+    if (decide && tg) for (const decision of ["approve", "deny"]) {
+      const b = document.createElement("button");
+      b.textContent = decision;
+      b.onclick = () => tg.sendData(JSON.stringify(
+        {action: "miniapp_decide", id: String(it.id), decision}));
+      d.appendChild(b);
+    }
+    el.appendChild(d);
+  }
+ });
+</script></body></html>
