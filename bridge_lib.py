@@ -70,7 +70,7 @@ class Config:
             if isinstance(v, dict)}
         self.voice_reply = bool(data.get("voice_reply", False))
         _engine = str(data.get("voice_engine_fa") or "pocket").lower()
-        self.voice_engine_fa = _engine if _engine in ("pocket", "gemini") else "pocket"
+        self.voice_engine_fa = _engine if _engine in ("gemini", "piper", "pocket") else "pocket"
         self.bot_username = (data.get("bot_username") or "").lstrip("@")
         self.bot_id = data.get("bot_id")
         self.bot_name_keywords = [str(k) for k in data.get("bot_name_keywords", [])]
@@ -247,12 +247,13 @@ class Config:
         return self.voice_reply
 
     def set_voice_engine_fa(self, engine: str) -> str:
-        """Persist the Persian voice engine: "gemini" (cloud) or
-        "pocket" (local). Gemini is only ever used for owner-private
-        voice replies; pocket remains the automatic fallback."""
+        """Persist the Persian voice engine: "gemini" (cloud),
+        "piper" (fast local) or "pocket" (local). Gemini is only ever
+        used for owner-private voice replies; the local engines are
+        the automatic fallbacks (see worker.generate_voice_file)."""
         engine = str(engine).lower()
-        if engine not in ("pocket", "gemini"):
-            raise ValueError("voice_engine_fa must be pocket or gemini")
+        if engine not in ("gemini", "piper", "pocket"):
+            raise ValueError("voice_engine_fa must be gemini, piper or pocket")
         data = dict(self._raw)
         data["voice_engine_fa"] = engine
         self._persist(data)

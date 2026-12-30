@@ -154,6 +154,21 @@ _GEMINI_TTS_HELPER = Path(os.environ.get(
     "GEMINI_TTS_HELPER", Path.home() / "gemini_tts.py"))
 _GEMINI_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Kore")
 _GEMINI_TIMEOUT = 180
+# Optional Piper TTS (fast local) for Persian voice: the Piper engine
+# is GPL-3.0-or-later, so it is NEVER vendored or imported here — it
+# runs only as an external subprocess (`python -m piper_tts`) from a
+# separately installed venv, and no voice model ships with this code
+# (voice models carry their own licenses; check the MODEL_CARD).
+# Install: python3 -m venv ~/piper-venv && ~/piper-venv/bin/pip
+# install piper-tts, then download a fa_IR voice .onnx(+.json).
+# Point PIPER_PYTHON / PIPER_MODEL at that venv python and model.
+# ~2.5 s for a short Persian sentence incl. model load (tested).
+_PIPER_PYTHON = Path(os.environ.get(
+    "PIPER_PYTHON", Path.home() / "piper-venv/bin/python")).expanduser()
+_PIPER_MODEL = Path(os.environ.get(
+    "PIPER_MODEL", Path.home() / "piper-voices/fa_IR-amir-medium.onnx")).expanduser()
+_PIPER_CHUNK_CHARS = 240
+_PIPER_TIMEOUT = 120
 
 
 def _prepare_persian_tts_text(text: str) -> str:
@@ -293,6 +308,55 @@ def _generate_gemini_voice_file(spoken: str, *, runner, out_dir: Path,
     return out
 
 
+def _generate_piper_voice_file(spoken: str, *, runner, out_dir: Path,
+                               stamp: int) -> Path:
+    """Persian voice via external Piper (subprocess only, never
+    imported — GPL engine stays at arm's length), chunked at 240
+    chars like pocket. Raises on any failure so the caller can fall
+    back to the next engine in the chain."""
+    text = _prepare_persian_tts_text(spoken)
+    if not text:
+        raise ValueError("nothing to speak")
+    if runner is None and not (_PIPER_PYTHON.is_file()
+                               and _PIPER_MODEL.is_file()):
+        raise RuntimeError(
+            f"Piper not installed (PIPER_PYTHON={_PIPER_PYTHON}, "
+            f"PIPER_MODEL={_PIPER_MODEL})")
+    wavs = []
+    for index, chunk in enumerate(
+            _chunk_persian_text(text, limit=_PIPER_CHUNK_CHARS)):
+        wav = out_dir / f"reply-{stamp}-piper{index}.wav"
+        proc = _run(runner, [str(_PIPER_PYTHON), "-m", "piper_tts",
+                             "-m", str(_PIPER_MODEL), "-f", str(wav),
+                             "--", chunk],
+                    timeout=_PIPER_TIMEOUT)
+        if getattr(proc, "returncode", 1) != 0 or not wav.is_file():
+            detail = ((getattr(proc, "stdout", "") or "")
+                      + (getattr(proc, "stderr", "") or ""))[:300]
+            raise RuntimeError(f"Piper TTS failed: {detail}")
+        wavs.append(wav)
+    ogg = out_dir / f"reply-{stamp}.ogg"
+    if len(wavs) == 1:
+        proc = _run(runner, ["ffmpeg", "-y", "-i", str(wavs[0]),
+                             "-c:a", "libopus", "-b:a", "32k", str(ogg)])
+    else:
+        listing = out_dir / f"reply-{stamp}-piper.txt"
+        listing.write_text(
+            "".join(f"file '{wav.name}'\n" for wav in wavs),
+            encoding="utf-8")
+        proc = _run(runner, ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                             "-i", str(listing), "-c:a", "libopus",
+                             "-b:a", "32k", str(ogg)])
+        listing.unlink(missing_ok=True)
+    if getattr(proc, "returncode", 1) != 0 or not ogg.is_file():
+        raise RuntimeError(
+            "ffmpeg opus conversion of Piper audio failed: "
+            f"{(getattr(proc, 'stderr', '') or '')[:200]}")
+    for wav in wavs:
+        wav.unlink(missing_ok=True)
+    return ogg
+
+
 def generate_voice_file(text: str, *, runner=None,
                         out_dir: Path | None = None,
                         engine_fa: str = "pocket", allow_cloud: bool = False,
@@ -312,42 +376,47 @@ def generate_voice_file(text: str, *, runner=None,
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = int(time.time() * 1000)
     if _is_persian_dominant(spoken):
-        fallback_from = None
-        if engine_fa == "gemini" and allow_cloud:
+        # Engine chains (voice_engine_fa): the selected engine first,
+        # then local fallbacks — a failure is noted in
+        # meta["fallback_from"], never silent. Gemini (cloud) only
+        # when allow_cloud (owner-private); Piper/pocket are local,
+        # so they may serve group/contact/guest voice too.
+        #   piper  -> piper, pocket
+        #   gemini -> gemini, pocket, piper   (owner-private only;
+        #             otherwise pocket, piper — text stays local)
+        #   pocket -> pocket, piper
+        engine = str(engine_fa or "pocket").lower()
+        if engine == "piper":
+            chain = ["piper", "pocket"]
+        elif engine == "gemini" and allow_cloud:
+            chain = ["gemini", "pocket", "piper"]
+        else:
+            chain = ["pocket", "piper"]
+        generators = {
+            "gemini": _generate_gemini_voice_file,
+            "piper": _generate_piper_voice_file,
+            "pocket": _generate_persian_voice_file,
+        }
+        errors = []
+        for name in chain:
             try:
-                path = _generate_gemini_voice_file(
+                path = generators[name](
                     spoken, runner=runner, out_dir=out_dir, stamp=stamp)
-                if meta is not None:
-                    meta.update(engine="gemini", voice=_GEMINI_TTS_VOICE)
-                return path
             except Exception as exc:
-                # Quota/timeout/API error: fall back to local pocket,
-                # and let the caller note it — never silent.
-                fallback_from = f"gemini: {exc}"[:300]
-        try:
-            path = _generate_persian_voice_file(
-                spoken, runner=runner, out_dir=out_dir, stamp=stamp)
+                errors.append(f"{name}: {exc}")
+                continue
             if meta is not None:
-                meta.update(engine="pocket")
-                if fallback_from:
-                    meta["fallback_from"] = fallback_from
+                meta.update(engine=name)
+                if name == "gemini":
+                    meta["voice"] = _GEMINI_TTS_VOICE
+                elif name == "piper":
+                    meta["voice"] = _PIPER_MODEL.stem
+                if errors:
+                    meta["fallback_from"] = "; ".join(errors)[:300]
             return path
-        except Exception:
-            if runner is not None:
-                raise
-            # Piper (voice_reply.py) is an optional offline fallback,
-            # used only if its model is installed.
-            import voice_reply
-            if not voice_reply.piper_available():
-                raise
-            path = voice_reply.synthesize_persian(
-                _prepare_persian_tts_text(spoken),
-                out_dir / f"reply-{stamp}.ogg")
-            if meta is not None:
-                meta.update(engine="piper")
-                if fallback_from:
-                    meta["fallback_from"] = fallback_from
-            return path
+        raise RuntimeError(
+            "Persian voice failed on all engines ("
+            + "; ".join(errors)[:400] + ")")
     mp3 = out_dir / f"reply-{stamp}.mp3"
     argv = [_TTS_CMD, "speak", "--output", str(mp3), "--speed", "105",
             "--text-stdin"]
@@ -578,7 +647,10 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
                 message_thread_id=message_thread_id)
         elif voice_result.get("fallback_from"):
             client.send_message(
-                chat_id, "جمنای جواب نداد، ویس رو آفلاین ساختم 🐱",
+                chat_id,
+                "جمنای جواب نداد، ویس رو آفلاین ساختم 🐱"
+                if str(voice_result["fallback_from"]).startswith("gemini")
+                else "موتور اول جواب نداد، ویس رو با موتور جایگزین ساختم 🐱",
                 reply_to_message_id=message_id,
                 message_thread_id=message_thread_id)
     else:

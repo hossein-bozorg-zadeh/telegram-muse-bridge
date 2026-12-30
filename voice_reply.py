@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Optional offline Persian voice note via Piper TTS (fallback engine).
+"""Optional offline Persian voice note via Piper TTS (external engine).
 
-Pocket TTS (worker.py) is the primary Persian voice; this Piper route is
-only used when pocket is not installed AND a Piper model is present.
+worker.py routes Persian voice through its engine chain
+(gemini/piper/pocket); this standalone helper synthesizes with Piper
+only. Piper's engine is GPL-3.0-or-later, so it is never vendored or
+imported here — it runs as an external subprocess
+(`python -m piper_tts`) from a separately installed venv, and no
+voice model ships with this code (models carry their own licenses).
 Nothing is downloaded and no text leaves the machine.
 
 Usage: voice_reply.py --chat-id <id> [--reply-to <id>]  (text on stdin)
-Model: $PIPER_MODEL, else ./voice/fa_IR-amir-medium.onnx next to this
-file. Requires the `piper` Python package and ffmpeg (libopus).
+Env: PIPER_PYTHON (venv python with piper-tts installed) and
+PIPER_MODEL (fa_IR .onnx voice model). Requires ffmpeg (libopus).
 """
 
 from __future__ import annotations
@@ -17,7 +21,6 @@ import os
 import subprocess
 import sys
 import tempfile
-import wave
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent
@@ -25,32 +28,33 @@ sys.path.insert(0, str(BASE))
 sys.path.insert(0, str(BASE / "connector"))
 
 
+def piper_python() -> Path:
+    return Path(os.environ.get(
+        "PIPER_PYTHON", Path.home() / "piper-venv/bin/python")).expanduser()
+
+
 def piper_model() -> Path:
     return Path(os.environ.get(
-        "PIPER_MODEL", BASE / "voice" / "fa_IR-amir-medium.onnx"))
+        "PIPER_MODEL", Path.home() / "piper-voices/fa_IR-amir-medium.onnx")).expanduser()
 
 
 def piper_available() -> bool:
-    if not piper_model().is_file():
-        return False
-    try:
-        import piper  # noqa: F401
-    except Exception:
-        return False
-    return True
+    return piper_python().is_file() and piper_model().is_file()
 
 
 def synthesize_persian(text: str, out_ogg: Path) -> Path:
     """Synthesize Persian text to an OGG/Opus file with Piper."""
-    if not piper_model().is_file():
-        raise RuntimeError(f"Piper model not found at {piper_model()}")
-    from piper import PiperVoice
-    voice = PiperVoice.load(str(piper_model()))
+    if not piper_available():
+        raise RuntimeError(
+            f"Piper not installed (PIPER_PYTHON={piper_python()}, "
+            f"PIPER_MODEL={piper_model()})")
     out_ogg.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=out_ogg.parent) as td:
         wav = Path(td) / "v.wav"
-        with wave.open(str(wav), "wb") as wf:
-            voice.synthesize_wav(text[:1200], wf)
+        subprocess.run(
+            [str(piper_python()), "-m", "piper_tts", "-m",
+             str(piper_model()), "-f", str(wav), "--", text[:1200]],
+            check=True, capture_output=True, text=True, timeout=120)
         subprocess.run(["ffmpeg", "-y", "-i", str(wav), "-c:a", "libopus",
                         "-b:a", "32k", str(out_ogg)],
                        check=True, capture_output=True)

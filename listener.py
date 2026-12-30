@@ -760,7 +760,7 @@ class Listener:
                  b("🗓️ برنامهٔ امروزم", "pishi:quick:plan")],
                 [b("🎙️ جواب صوتی: " + ("روشن ✅" if getattr(cfg, "voice_reply", False) else "خاموش"),
                    "pishi:ui:voice_toggle")],
-                [b("🗣️ صدای فارسی: " + ("Gemini (Kore)" if getattr(cfg, "voice_engine_fa", "pocket") == "gemini" else "آفلاین (pocket)"),
+                [b("🗣️ صدای فارسی: " + {"gemini": "Gemini Kore", "piper": "Piper آفلاین سریع"}.get(getattr(cfg, "voice_engine_fa", "pocket"), "pocket آفلاین"),
                    "pishi:ui:voice_engine_toggle")],
                 back]
         if name == "reminders":
@@ -870,10 +870,14 @@ class Listener:
                     notice = "⏳ انقضا عوض شد"
                 screen, buttons = self._menu_screen("access", cfg)
             elif data == "pishi:ui:voice_engine_toggle":
+                # Cycle: Gemini Kore -> Piper آفلاین سریع ->
+                # pocket آفلاین -> Gemini Kore ...
                 cfg.set_voice_engine_fa(
-                    "pocket" if cfg.voice_engine_fa == "gemini" else "gemini")
-                notice = ("🗣️ Gemini (Kore)" if cfg.voice_engine_fa == "gemini"
-                          else "🗣️ آفلاین (pocket)")
+                    {"gemini": "piper", "piper": "pocket"}.get(
+                        cfg.voice_engine_fa, "gemini"))
+                notice = "🗣️ " + {"gemini": "Gemini Kore",
+                                   "piper": "Piper آفلاین سریع"}.get(
+                                       cfg.voice_engine_fa, "pocket آفلاین")
                 screen, buttons = self._menu_screen("quick", cfg)
             elif data == "pishi:ui:voice_toggle":
                 cfg.set_voice_reply(not cfg.voice_reply)
