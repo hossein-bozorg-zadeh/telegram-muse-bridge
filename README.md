@@ -57,6 +57,15 @@ dependencies for the bridge itself.
   - `/channels` — channels the bot has seen
   - `/post <text>` — post to your channel (`/post <chat_id> <text>`
     when there are several)
+  - `/delete` — reply to one of the bot's messages to delete it (also
+    `delete` / `حذف` / `پاک کن`, or `/delete <message_id>`); bulk
+    "delete your messages" (recent 10; "last message" = 1, "last N",
+    "all" = 50; «پیام‌هات رو پاک کن») deletes tracked bot-sent messages
+    in that chat (`state/sent_messages.jsonl`, recorded by the
+    listener/worker TrackedClient and the tg.py CLI; tracking starts at
+    deploy). Owner-only, private/allowlisted group, honest
+    deleted/failed count, 429 hard stop. Agent side:
+    `worker.py delete-message|delete-recent`, `tg.py delete-message`.
 - **Inline-button menu** (owner-private only, instant, never wakes the
   assistant): status, contacts (approve/decline/revoke buttons),
   channels (post + music-capture toggle + latest captured tracks),
@@ -231,10 +240,21 @@ and placeholder, plus `get-me`/`get-chat`/`leave-chat` and raw
   only report a message stuck unclaimed or a failed recovery.
 - An append-only `conversation.md` log records incoming/outgoing
   messages for continuity.
-- **Guardian self-healing**: `start_listener.sh` is an optional,
-  idempotent manual starter a watchdog/hook can call when the
-  heartbeat goes stale (>~90 s). The systemd unit remains the
-  supported deployment; the script never reads or writes the token.
+- **Guardian self-healing**: `start_listener.sh` is an optional manual
+  starter a watchdog/hook can call. A heartbeat older than 90 s always
+  triggers an automatic restart first, however old it is — a hung
+  listener process is killed (only processes whose cmdline contains
+  this tree's `listener.py`) and restarted, never a wake-only path.
+  A fresh heartbeat (<=90 s) is left alone. The queue hook re-wakes
+  every 120 s while the heartbeat stays stale. The systemd unit
+  remains the supported deployment; the script never reads or writes
+  the token.
+- **Group addressing ignores links**: URLs, bare domains, and emails
+  are stripped before keyword/@mention checks, so a link alone (e.g.
+  a muse.ai invite URL containing the keyword "Muse") never summons
+  the bot; real text around the link still does. Group senders with
+  `is_owner=false` are not the owner and are addressed by their own
+  name; `conversation.md` logs the actual sender name.
 
 ## Security
 
@@ -274,7 +294,8 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
 - `worker.py` — the assistant's queue CLI: `claim`, `reply`
   (text/HTML/voice), `forward`, `approve-contact`, `decline-contact`,
   `revoke-contact`, `list-contacts`, `list-channel-songs`,
-  `allow-group`, `status`, `heartbeat`, `list-pending`,
+  `allow-group`, `delete-message`, `delete-recent`, `status`,
+  `heartbeat`, `list-pending`,
   `retry-failed`, `cancel`, `handled`, `failed`, `pairing`.
 - `connector/tg.py` — Bot API client + CLI: `get-me`, `send-message`
   (chunking, reply/thread, inline buttons, HTML/MarkdownV2 + plain
@@ -282,7 +303,8 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
   (decision buttons), `send-photo`, `send-document`, `send-voice`,
   `send-chat-action`, `set-reaction`, `get-updates`, `get-chat`,
   `leave-chat`, `get-file`, `download-file`, `forward-message`,
-  `edit-message` (incl. inline), `answer-callback-query`, profile /
+  `edit-message` (incl. inline), `delete-message`,
+  `answer-callback-query`, profile /
   commands-menu / inline setters.
 - `tools/read_export.py` — read-only reader for Telegram Desktop JSON
   chat exports (transcript, stats, search).

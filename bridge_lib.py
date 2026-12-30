@@ -518,8 +518,26 @@ def guest_decision(record: dict, cfg: Config) -> tuple[str, str]:
 # Relevance / access policy
 # --------------------------------------------------------------------------
 
+_URL_RE = re.compile(
+    r"(?:https?://|www\.)\S+"
+    r"|(?<![\w@])(?:[a-z0-9-]+\.)+[a-z]{2,24}(?:/\S*)?"
+    r"|[\w.+-]+@[\w-]+(?:\.[\w-]+)+",
+    re.IGNORECASE)
+
+
+def _strip_urls(text: str) -> str:
+    """Remove URLs / bare domains / emails before addressing checks.
+
+    A link alone must never address the bot: the keyword "Muse" inside
+    a muse.ai invite URL (or an @username inside a URL path) is not
+    someone calling the bot. Real text around the link still counts.
+    """
+    return _URL_RE.sub(" ", text or "")
+
+
 def _mentions_bot(record: dict, cfg: Config) -> bool:
-    text = f"{record.get('text') or ''}\n{record.get('caption') or ''}"
+    text = _strip_urls(
+        f"{record.get('text') or ''}\n{record.get('caption') or ''}")
     if cfg.bot_username:
         if re.search(rf"@{re.escape(cfg.bot_username)}\b", text, re.IGNORECASE):
             return True
@@ -534,7 +552,8 @@ def _mentions_bot(record: dict, cfg: Config) -> bool:
 
 
 def _keyword_hit(record: dict, cfg: Config) -> bool:
-    text = f"{record.get('text') or ''} {record.get('caption') or ''}"
+    text = _strip_urls(
+        f"{record.get('text') or ''} {record.get('caption') or ''}")
     for keyword in cfg.bot_name_keywords:
         if keyword and re.search(rf"(?<!\w){re.escape(keyword)}(?!\w)",
                                  text, re.IGNORECASE):
@@ -639,6 +658,7 @@ class QueueStore:
         self.channel_songs_path = self.dir / "channel_songs.jsonl"
         self.contacts_path = self.dir / "contacts.json"
         self.relay_path = self.dir / "relay.json"
+        self.sent_messages_path = self.dir / "sent_messages.jsonl"
         self._thread_lock = threading.Lock()
 
     # -- locking / IO helpers ------------------------------------------
@@ -912,6 +932,7 @@ class QueueStore:
                 "date": r.get("date"),
                 "from_id": r.get("from_id"),
                 "from_username": r.get("from_username"),
+                "from_name": r.get("from_name"),
                 "is_owner": bool(r.get("is_owner")),
                 "text": (r.get("text") or "")[:char_cap],
                 "caption": (r.get("caption") or "")[:char_cap],
@@ -1426,6 +1447,91 @@ class QueueStore:
         except OSError:
             pass
 
+    # -- sent-message tracking (for delete-own-messages) -----------------
+    SENT_MESSAGES_CAP = 1000
+
+    def record_sent_messages(self, chat_id, message_ids) -> None:
+        """Append bot-sent message ids (chat_id + message_id + ts).
+
+        Lets the owner bulk-delete the bot's recent messages in a chat
+        ("delete your messages") without choosing each one. Capped file,
+        best-effort: tracking must never fail a send.
+        """
+        try:
+            ids = [int(m) for m in (message_ids or []) if m is not None]
+            if chat_id is None or not ids:
+                return
+            now = time.time()
+            with self._locked():
+                with open(self.sent_messages_path, "a",
+                          encoding="utf-8") as fh:
+                    for mid in ids:
+                        fh.write(json.dumps(
+                            {"chat_id": int(chat_id), "message_id": mid,
+                             "ts": now}) + "\n")
+                try:
+                    os.chmod(self.sent_messages_path, 0o600)
+                except OSError:
+                    pass
+                if self.sent_messages_path.stat().st_size > 512 * 1024:
+                    lines = self.sent_messages_path.read_text(
+                        encoding="utf-8").splitlines()
+                    self.sent_messages_path.write_text(
+                        "\n".join(lines[-self.SENT_MESSAGES_CAP:]) + "\n",
+                        encoding="utf-8")
+        except Exception:
+            pass
+
+    def recent_sent_messages(self, chat_id, limit: int = 10) -> list[int]:
+        """Newest-first tracked bot message ids in one chat, deduped."""
+        out: list[int] = []
+        try:
+            lines = self.sent_messages_path.read_text(
+                encoding="utf-8").splitlines()
+        except OSError:
+            return out
+        seen = set()
+        for line in reversed(lines):
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if entry.get("chat_id") != chat_id:
+                continue
+            mid = entry.get("message_id")
+            if mid is None or mid in seen:
+                continue
+            seen.add(mid)
+            out.append(int(mid))
+            if len(out) >= max(1, int(limit)):
+                break
+        return out
+
+    def forget_sent_messages(self, chat_id, message_ids) -> None:
+        """Drop ids from tracking after a confirmed delete. Best-effort."""
+        try:
+            drop = {int(m) for m in (message_ids or []) if m is not None}
+            if not drop:
+                return
+            with self._locked():
+                lines = self.sent_messages_path.read_text(
+                    encoding="utf-8").splitlines()
+                kept = []
+                for line in lines:
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if entry.get("chat_id") == chat_id and \
+                            entry.get("message_id") in drop:
+                        continue
+                    kept.append(line)
+                self.sent_messages_path.write_text(
+                    "\n".join(kept) + ("\n" if kept else ""),
+                    encoding="utf-8")
+        except Exception:
+            pass
+
     # -- heartbeat ----------------------------------------------------------
     def write_heartbeat(self, payload: dict) -> None:
         tmp = self.heartbeat_path.with_name(
@@ -1875,13 +1981,34 @@ def hook_decision(*, pending_ids, stale_claimed_ids, reasons: dict,
     contact_pending records alone never wake the agent: they accumulate
     silently and are forwarded by the approve action itself. Everything
     else pending wakes; stale claims wake for reclaim (except accumulated
-    contact_pending, which needs no agent); a stale heartbeat wakes for
-    listener recovery. Wake storms are throttled by signature + interval.
+    contact_pending, which needs no agent).
+
+    Guardian rule: a heartbeat older than 90s ALWAYS means restart the
+    listener first, however old it is — never a wake-only/report-only
+    path (a >600s heartbeat once only woke the agent and the bot never
+    came back). The stale wake re-fires every 120s while the heartbeat
+    stays stale, so a failed restart is retried instead of being
+    throttled away for 600s. Wake storms are throttled by signature +
+    interval.
     """
     wakeable = [u for u in pending_ids
                 if reasons.get(u) != "contact_pending"]
     stale = [u for u in stale_claimed_ids
              if reasons.get(u) != "contact_pending"]
+    heartbeat_stale = heartbeat_age is not None and heartbeat_age > 90
+    restart = ({"action": "restart_listener_first",
+                "instruction": "Heartbeat stale >90s: restart the "
+                               "listener first (systemd installer or "
+                               "start_listener.sh), verify a fresh "
+                               "heartbeat, then handle pending records. "
+                               "Do not only wake/report."}
+               if heartbeat_stale else {})
+    if heartbeat_stale and now - meta.get("last_stale_wake", 0) > 120:
+        return {"decision": "wake", "reason": "telegram_listener_stale",
+                "payload": {"pending_update_ids": wakeable,
+                            "heartbeat_age_seconds": heartbeat_age,
+                            **restart},
+                "meta_updates": {"last_stale_wake": now}}
     sig = ",".join(str(p) for p in wakeable)
     stale_sig = ",".join(str(p) for p in stale)
     if wakeable and (sig != meta.get("sig")
@@ -1890,25 +2017,77 @@ def hook_decision(*, pending_ids, stale_claimed_ids, reasons: dict,
                 "payload": {"pending_update_ids": wakeable,
                             "contact_pending_count":
                                 len(pending_ids) - len(wakeable),
-                            "heartbeat_age_seconds": heartbeat_age},
+                            "heartbeat_age_seconds": heartbeat_age,
+                            **restart},
                 "meta_updates": {"sig": sig, "last_wake": now}}
     if stale and (stale_sig != meta.get("stale_sig")
                   or now - meta.get("last_claim_stale_wake", 0) > 600):
         return {"decision": "wake", "reason": "telegram_claim_stale",
                 "payload": {"stale_claimed_update_ids": stale,
                             "lease_seconds": 600,
-                            "heartbeat_age_seconds": heartbeat_age},
+                            "heartbeat_age_seconds": heartbeat_age,
+                            **restart},
                 "meta_updates": {"stale_sig": stale_sig,
                                  "last_claim_stale_wake": now}}
-    if heartbeat_age is not None and heartbeat_age > 75 \
-            and now - meta.get("last_stale_wake", 0) > 600:
-        return {"decision": "wake", "reason": "telegram_listener_stale",
-                "payload": {"pending_update_ids": wakeable,
-                            "heartbeat_age_seconds": heartbeat_age},
-                "meta_updates": {"last_stale_wake": now}}
     return {"decision": "silent", "reason": "no_pending_telegram",
             "payload": {"pending": len(pending_ids),
                         "wakeable_pending": len(wakeable),
                         "stale_claimed": len(stale),
                         "heartbeat_age_seconds": heartbeat_age},
             "meta_updates": {}}
+
+
+class TrackedClient:
+    """Wrap a tg client, recording every bot-sent message id.
+
+    send_message/send_photo/send_document/send_voice/forward_message
+    results are recorded in the store's sent_messages.jsonl so the owner
+    can bulk-delete the bot's recent messages in a chat. A successful
+    delete_message forgets the id. Everything else delegates untouched;
+    tracking never raises and never changes results/errors.
+    """
+
+    _SEND_METHODS = ("send_message", "send_photo", "send_document",
+                     "send_voice", "forward_message")
+
+    def __init__(self, client, store):
+        object.__setattr__(self, "_client", client)
+        object.__setattr__(self, "_store", store)
+
+    def __getattr__(self, name):
+        return getattr(object.__getattribute__(self, "_client"), name)
+
+    def __setattr__(self, name, value):
+        setattr(object.__getattribute__(self, "_client"), name, value)
+
+    @staticmethod
+    def _ids_from(result) -> list[int]:
+        items = result if isinstance(result, list) else [result]
+        return [int(item["message_id"]) for item in items
+                if isinstance(item, dict) and item.get("message_id")]
+
+    def _send(self, name, chat_id, args, kwargs):
+        result = getattr(self._client, name)(chat_id, *args, **kwargs)
+        self._store.record_sent_messages(chat_id, self._ids_from(result))
+        return result
+
+    def send_message(self, chat_id, *args, **kwargs):
+        return self._send("send_message", chat_id, args, kwargs)
+
+    def send_photo(self, chat_id, *args, **kwargs):
+        return self._send("send_photo", chat_id, args, kwargs)
+
+    def send_document(self, chat_id, *args, **kwargs):
+        return self._send("send_document", chat_id, args, kwargs)
+
+    def send_voice(self, chat_id, *args, **kwargs):
+        return self._send("send_voice", chat_id, args, kwargs)
+
+    def forward_message(self, chat_id, *args, **kwargs):
+        return self._send("forward_message", chat_id, args, kwargs)
+
+    def delete_message(self, chat_id, message_id):
+        result = self._client.delete_message(chat_id, message_id)
+        if result:
+            self._store.forget_sent_messages(chat_id, [message_id])
+        return result

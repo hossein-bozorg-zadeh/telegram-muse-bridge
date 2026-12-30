@@ -21,6 +21,7 @@ import fcntl
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
@@ -35,14 +36,15 @@ from bridge_lib import (  # noqa: E402
     approve_contact, chosen_inline_decision, contact_text, decline_contact,
     detect_language, guest_decision,
     normalize_chosen_inline_result, normalize_guest_message,
-    normalize_update,
+    TrackedClient, normalize_update,
     relevance, revoke_contact)
 import tg  # noqa: E402
 
 log = logging.getLogger("tg-listener")
 
 INSTANT_COMMANDS = ("/start", "/help", "/status", "/cancel", "/contacts",
-                    "/approve", "/decline", "/revoke", "/channels", "/post")
+                    "/approve", "/decline", "/revoke", "/channels", "/post",
+                    "/delete")
 HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message and I'll answer here.\n"
              "/start — welcome\n/help — this help\n"
              "/status — bridge and queue status\n"
@@ -54,6 +56,9 @@ HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message 
              "/channels — channels I can post to\n"
              "/post <text> — post to your channel "
              "(several channels: /post <chat_id> <text>)\n"
+             "/delete — reply to one of my messages to delete it "
+             "(or /delete <message_id>; also: delete / حذف / پاک کن; "
+             "\"delete your messages\" deletes my recent ones)\n"
              "↩️ Reply to a forwarded contact message to answer them")
 
 
@@ -80,6 +85,71 @@ def parse_instant_command(text: str, bot_username: str = "") -> str | None:
     parsed = parse_owner_command(text, bot_username)
     return parsed[0] if parsed else None
 
+
+# Delete-own-message forms (owner only, handled in process_updates):
+# reply to a bot message with one of these exact words, or "/delete <id>".
+DELETE_WORDS = {"delete", "حذف", "پاک کن", "پاکش کن"}
+
+
+def parse_delete_command(text: str, bot_username: str = ""):
+    """Parse a delete form -> (message_id, persian, bulk_count) or None.
+
+    Forms: reply to a bot message with "/delete", "delete", "حذف" or
+    "پاک کن"; "/delete <message_id>"; or bulk without choosing a message:
+    "delete your messages" (recent 10), "delete your last message" (1),
+    "delete your last 5 messages", "delete all your messages" (50),
+    «پیام‌هات رو پاک کن», «آخرین پیامت رو حذف کن», «۵ پیام آخرت رو پاک کن».
+    Exactly one of message_id / bulk_count is set, or both None (reply
+    form). Anything longer/different is ordinary chat.
+    """
+    stripped = " ".join((text or "").strip().split())
+    if not stripped:
+        return None
+    lowered = stripped.lower().rstrip("!.。")
+    if lowered in DELETE_WORDS:
+        return None, lowered != "delete", None
+    parts = stripped.split()
+    token = parts[0].lower()
+    if "@" in token:
+        token, _, suffix = token.partition("@")
+        if bot_username and suffix != bot_username.lower():
+            return None
+    if token == "/delete":
+        if len(parts) == 1:
+            return None, False, None
+        if len(parts) == 2 and parts[1].isdigit():
+            return int(parts[1]), False, None
+        return None
+    # Bulk English: delete [all] your [last|recent] [N] message(s)
+    m = re.fullmatch(
+        r"(?:please )?(?:delete|remove) (all )?your "
+        r"(?:(last|recent) )?(\d+ )?(messages?)(?: please)?", lowered)
+    if m:
+        if m.group(1):
+            return None, False, 50
+        if m.group(3):
+            return None, False, max(1, min(50, int(m.group(3))))
+        if m.group(2) == "last" and m.group(4) == "message":
+            return None, False, 1
+        return None, False, 10
+    # Bulk Persian (normalise ZWNJ/Arabic letters/Persian digits)
+    fa = (lowered.replace("\u200c", " ").replace("ي", "ی")
+          .replace("ك", "ک"))
+    for fa_digit, digit in zip("۰۱۲۳۴۵۶۷۸۹", "0123456789"):
+        fa = fa.replace(fa_digit, digit)
+    fa = " ".join(fa.split())
+    if ("پیام" in fa and ("پاک کن" in fa or "حذف کن" in fa)
+            and any(w in fa for w in ("هات", "هایت", "پیامت", "آخرت", "اخیرت"))
+            and len(fa.split()) <= 9):
+        digits = re.search(r"\d+", fa)
+        if "همه" in fa:
+            return None, True, 50
+        if digits:
+            return None, True, max(1, min(50, int(digits.group())))
+        if "آخرین پیامت" in fa or "آخرین پیام هات" in fa:
+            return None, True, 1
+        return None, True, 10
+    return None
 
 class TypingKeeper:
     """Keeps 'typing...' alive per chat until updates are handled.
@@ -221,12 +291,13 @@ class StatusKeeper:
                 self._active.pop(update_id, None)
 
 
+
 class Listener:
     def __init__(self, client, store: QueueStore, config_loader,
                  *, typing: TypingKeeper | None = None,
                  status: StatusKeeper | None = None):
-        self.client = client
         self.store = store
+        self.client = TrackedClient(client, store)
         self.config_loader = config_loader  # callable -> Config (reloaded)
         self.typing = typing
         self.status = status
@@ -415,6 +486,23 @@ class Listener:
                                            drop_reason="no_message")
                 counters["dropped" if not result["duplicate"]
                          else "duplicates"] += 1
+                continue
+            # Delete-own-message: owner replying to a bot message with
+            # /delete, delete, حذف or پاک کن (or /delete <message_id>) in
+            # private chat / an allowlisted group. Intercepted before the
+            # contact relay and relevance so it never relays, queues, or
+            # wakes the agent. Non-owners are dropped silently — they can
+            # never delete anything through the bot.
+            delete_form = parse_delete_command(record.get("text") or "",
+                                               cfg.bot_username)
+            if delete_form is not None and not record.get("from_is_bot"):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="instant_command/delete")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                self._handle_delete_command(delete_form, record, cfg)
                 continue
             # Owner replying to a forwarded approved-contact message:
             # relay it back to that contact instantly, no agent wake.
@@ -953,6 +1041,128 @@ class Listener:
         except Exception as exc:
             log.warning("ui callback failed: %s", exc)
 
+    def _handle_delete_command(self, delete_form, record: dict,
+                               cfg: Config) -> None:
+        """Delete one of the bot's own messages at the owner's request.
+
+        Reply form only deletes when the replied-to message is verifiably
+        the bot's (reply_to_from_id == cfg.bot_id). The <message_id> form
+        relies on Telegram: deleteMessage only succeeds for the bot's own
+        messages (or with admin rights), and an API error is reported
+        honestly, never as deleted. The owner's command message is then
+        deleted too when possible. Non-owners, non-allowlisted groups,
+        and group mistakes are silent; private mistakes get a short note.
+        """
+        message_id, persian, bulk_count = delete_form
+        chat_id = record.get("chat_id")
+        chat_type = record.get("chat_type")
+        private = chat_type == "private"
+        if record.get("from_id") not in cfg.owner_ids:
+            return
+        if not private and not (chat_type in ("group", "supergroup")
+                                and chat_id in cfg.group_ids):
+            return
+
+        def note(en: str, fa: str) -> None:
+            if private:
+                self.client.send_message(
+                    chat_id, fa if persian else en,
+                    reply_to_message_id=record.get("message_id"))
+
+        try:
+            if bulk_count is not None:
+                self._bulk_delete(bulk_count, persian, record)
+                return
+            if message_id is None:
+                if not record.get("reply_to_message_id"):
+                    note("Reply to one of my messages with /delete, "
+                         "or use /delete <message_id>.",
+                         "روی یکی از پیام‌های من با «حذف» ریپلای کن، "
+                         "یا از /delete <message_id> استفاده کن.")
+                    return
+                if not cfg.bot_id or \
+                        record.get("reply_to_from_id") != cfg.bot_id:
+                    note("I can only delete my own messages.",
+                         "فقط پیام‌های خودم رو می‌تونم حذف کنم.")
+                    return
+                message_id = record["reply_to_message_id"]
+            try:
+                self.client.delete_message(chat_id, message_id)
+            except tg.RateLimitError:
+                raise
+            except Exception as exc:
+                log.warning("deleteMessage failed chat=%s msg=%s: %s",
+                            chat_id, message_id, exc)
+                note(f"Couldn't delete that message: {exc}",
+                     f"نتونستم اون پیام رو حذف کنم: {exc}")
+                return
+            # Best-effort: remove the owner's command message too.
+            try:
+                if record.get("message_id") != message_id:
+                    self.client.delete_message(
+                        chat_id, record.get("message_id"))
+            except tg.RateLimitError:
+                raise
+            except Exception:
+                pass
+            self.client.send_message(
+                chat_id, "حذف شد 🗑️" if persian else "Deleted 🗑️",
+                message_thread_id=record.get("message_thread_id"))
+        except tg.RateLimitError as exc:
+            log.warning("delete stopped by 429 (retry_after=%ss)",
+                        exc.retry_after)
+        except Exception as exc:
+            log.warning("delete command failed: %s", exc)
+
+    def _bulk_delete(self, count: int, persian: bool,
+                     record: dict) -> None:
+        """Delete the bot's recent tracked messages in this chat.
+
+        Honest count: successes and failures are both reported (messages
+        older than ~48h may refuse deletion). A 429 stops immediately
+        with no further API calls. The owner's command message is
+        deleted too when possible; the confirmation itself is tracked,
+        so a later bulk delete removes it as well.
+        """
+        chat_id = record.get("chat_id")
+        ids = [m for m in self.store.recent_sent_messages(chat_id, count)
+               if m != record.get("message_id")]
+        if not ids:
+            self.client.send_message(
+                chat_id,
+                "پیام ثبت‌شده‌ای از من اینجا نیست 🗑️" if persian else
+                "No tracked messages of mine here yet 🗑️",
+                message_thread_id=record.get("message_thread_id"))
+            return
+        deleted = failed = 0
+        for mid in ids:
+            try:
+                self.client.delete_message(chat_id, mid)
+                deleted += 1
+            except tg.RateLimitError:
+                raise
+            except Exception as exc:
+                failed += 1
+                log.warning("bulk deleteMessage failed chat=%s msg=%s: %s",
+                            chat_id, mid, exc)
+        try:
+            self.client.delete_message(chat_id, record.get("message_id"))
+        except tg.RateLimitError:
+            raise
+        except Exception:
+            pass
+        if persian:
+            text = f"{deleted} پیامم رو حذف کردم 🗑️"
+            if failed:
+                text += f" ({failed} تا نشد)"
+        else:
+            text = f"Deleted {deleted} of my messages 🗑️"
+            if failed:
+                text += f" ({failed} couldn't be deleted)"
+        self.client.send_message(
+            chat_id, text,
+            message_thread_id=record.get("message_thread_id"))
+
     def _handle_instant_command(self, command: str, record: dict,
                                 cfg: Config | None = None,
                                 arg: str = "") -> None:
@@ -990,6 +1200,13 @@ class Listener:
                 _, buttons = self._menu_screen("channels", cfg)
                 self.client.send_message(chat_id, self._channels_text(),
                                          buttons=buttons)
+                return
+            if command == "/delete":
+                self.client.send_message(
+                    chat_id,
+                    "Reply to one of my messages with /delete, "
+                    "or use /delete <message_id>.",
+                    reply_to_message_id=record.get("message_id"))
                 return
             if command in ("/approve", "/decline", "/revoke"):
                 text = self._contact_command(command, arg, cfg)
