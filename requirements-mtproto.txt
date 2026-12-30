@@ -1,0 +1,4 @@
+# Optional MTProto (personal-account) client. NOT required by the bridge.
+# Telethon is MIT-licensed. Install only in a separate venv, only if the
+# owner explicitly enables MTProto (see README warnings).
+Telethon>=1.36,<2

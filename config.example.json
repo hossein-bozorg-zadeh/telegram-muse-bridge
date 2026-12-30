@@ -19,5 +19,7 @@
   "chat_contact_ids": [],
   "chat_limits": {},
   "voice_reply": false,
-  "voice_engine_fa": "pocket"
+  "voice_engine_fa": "pocket",
+  "mtproto_enabled": false,
+  "mtproto_session_path": "state/mtproto.session"
 }

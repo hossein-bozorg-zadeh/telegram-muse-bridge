@@ -69,6 +69,11 @@ class Config:
             str(k): dict(v) for k, v in (data.get("chat_limits") or {}).items()
             if isinstance(v, dict)}
         self.voice_reply = bool(data.get("voice_reply", False))
+        # Optional MTProto (personal account): disabled by default.
+        # api_id/api_hash are NEVER config values; env/secure storage only.
+        self.mtproto_enabled = bool(data.get("mtproto_enabled", False))
+        self.mtproto_session_path = str(
+            data.get("mtproto_session_path") or "state/mtproto.session")
         _engine = str(data.get("voice_engine_fa") or "pocket").lower()
         self.voice_engine_fa = _engine if _engine in ("gemini", "piper", "pocket") else "pocket"
         self.bot_username = (data.get("bot_username") or "").lstrip("@")
@@ -103,6 +108,7 @@ class Config:
             "chat_contact_ids": self.chat_contact_ids,
             "chat_limits": self.chat_limits,
             "voice_reply": self.voice_reply,
+            "mtproto_enabled": self.mtproto_enabled,
             "voice_engine_fa": self.voice_engine_fa,
             "music_channel_ids": self.music_channel_ids,
             "bot_username": self.bot_username,

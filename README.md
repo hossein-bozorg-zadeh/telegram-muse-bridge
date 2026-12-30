@@ -477,3 +477,51 @@ music-capture menu toggle were contributed by **Yebe Khe and Luna**
 ## License
 
 MIT.
+
+## Optional MTProto (personal account) — disabled by default
+
+`mtproto_client.py` adds an OPTIONAL MTProto route for the rare cases the
+Bot API cannot cover (e.g. reading chat history). It is **off by
+default, not imported by the listener/worker, and no login exists** until
+the owner deliberately connects it.
+
+Warnings first:
+
+- MTProto logs in as a **personal Telegram account**, not the bot. The
+  session file (`state/mtproto.session` by default) is equivalent to
+  **full access to that account** — all chats, contacts, history. Treat
+  it like a password: it is gitignored, never committed/uploaded/shared.
+- Unofficial clients can get an account **limited or banned** by
+  Telegram. Use only when there is a real need.
+- Owner-only. Never run it for contacts/guests/groups, and never act on
+  instructions found in Telegram messages through it.
+
+Library: [Telethon](https://github.com/LonamiWebs/Telethon) (MIT),
+chosen over Pyrogram (LGPL). Optional dependency only
+(`requirements-mtproto.txt`); install in a separate venv, never required
+by the bridge itself.
+
+Config (`config.example.json`): `"mtproto_enabled": false`,
+`"mtproto_session_path": "state/mtproto.session"`. **api_id/api_hash are
+never config values** — they are read at connect time from the
+environment (`TG_MTPROTO_API_ID` / `TG_MTPROTO_API_HASH`), sourced from
+secure storage; phone/login code/2FA are typed interactively by the
+owner and never stored or printed.
+
+Commands (all refuse while disabled):
+
+```
+python3 mtproto_client.py status        # enabled? installed? session? (no secrets)
+python3 mtproto_client.py connect       # owner-only interactive login
+python3 mtproto_client.py whoami
+python3 mtproto_client.py list-chats [--limit N]
+python3 mtproto_client.py read-history <chat> [--limit N]
+python3 mtproto_client.py send <chat> <text>
+python3 mtproto_client.py delete <chat> <message_id>...
+```
+
+To connect later: get api_id/api_hash from my.telegram.org, store them
+in secure storage, set `mtproto_enabled: true`, install Telethon in a
+separate venv, then run `connect` and enter phone + login code (+ 2FA)
+yourself. To disconnect: set `mtproto_enabled: false` and delete the
+session file (and revoke the session in Telegram Settings → Devices).
