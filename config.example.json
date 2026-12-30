@@ -10,5 +10,6 @@
   "state_dir": "./state",
   "typing_interval_seconds": 4,
   "typing_max_seconds": 600,
-  "approved_contact_ids": []
+  "approved_contact_ids": [],
+  "music_channel_ids": []
 }

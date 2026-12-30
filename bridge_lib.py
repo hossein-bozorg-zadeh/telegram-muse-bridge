@@ -61,6 +61,8 @@ class Config:
         self.group_ids = [int(x) for x in data.get("group_ids", [])]
         self.approved_contact_ids = [
             int(x) for x in data.get("approved_contact_ids", [])]
+        self.music_channel_ids = [
+            int(x) for x in data.get("music_channel_ids", [])]
         self.bot_username = (data.get("bot_username") or "").lstrip("@")
         self.bot_id = data.get("bot_id")
         self.bot_name_keywords = [str(k) for k in data.get("bot_name_keywords", [])]
@@ -90,6 +92,7 @@ class Config:
             "owner_ids": self.owner_ids,
             "group_ids": self.group_ids,
             "approved_contact_ids": self.approved_contact_ids,
+            "music_channel_ids": self.music_channel_ids,
             "bot_username": self.bot_username,
             "bot_id": self.bot_id,
             "bot_name_keywords": self.bot_name_keywords,
@@ -541,6 +544,7 @@ class QueueStore:
         self.pairing_path = self.dir / "pairing.json"
         self.heartbeat_path = self.dir / "heartbeat.json"
         self.channels_path = self.dir / "channels.json"
+        self.channel_songs_path = self.dir / "channel_songs.jsonl"
         self.contacts_path = self.dir / "contacts.json"
         self.relay_path = self.dir / "relay.json"
         self._thread_lock = threading.Lock()
@@ -939,6 +943,93 @@ class QueueStore:
             }
 
     # -- channel discovery --------------------------------------------------
+    # -- music-channel song capture ---------------------------------------
+    def record_channel_song(self, post: dict,
+                            music_channel_ids) -> dict | None:
+        """Capture audio metadata from an allowlisted music channel post.
+
+        Only channels in ``music_channel_ids`` (local.json) are captured;
+        every other channel stays metadata-only discovery. Appends one
+        JSON line to state/channel_songs.jsonl, deduped by
+        chat_id+message_id. Never queues/wakes/replies. Returns the song
+        record, {"duplicate": True, ...} if already captured, or None
+        when the post is not a capturable song.
+        """
+        chat = post.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat.get("type") != "channel" or chat_id is None:
+            return None
+        if int(chat_id) not in {int(x) for x in (music_channel_ids or [])}:
+            return None
+        audio = post.get("audio") if isinstance(post.get("audio"), dict) else None
+        document = post.get("document") \
+            if isinstance(post.get("document"), dict) else None
+        if audio is None and document is not None:
+            mime = str(document.get("mime_type") or "")
+            name = str(document.get("file_name") or "").lower()
+            if mime.startswith("audio/") or name.endswith(
+                    (".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav")):
+                audio = document
+        if audio is None:
+            return None
+        song = {
+            "chat_id": int(chat_id),
+            "chat_title": chat.get("title"),
+            "message_id": post.get("message_id"),
+            "date": post.get("date"),
+            "performer": audio.get("performer"),
+            "title": audio.get("title"),
+            "file_name": audio.get("file_name"),
+            "caption": post.get("caption"),
+            "duration": audio.get("duration"),
+            "mime_type": audio.get("mime_type"),
+            "captured_at": time.time(),
+        }
+        with self._locked():
+            existing = self._read_channel_songs_locked()
+            for old in existing:
+                if (old.get("chat_id") == song["chat_id"]
+                        and old.get("message_id") == song["message_id"]):
+                    return {"duplicate": True, **old}
+            fd = os.open(self.channel_songs_path,
+                         os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, (json.dumps(song, ensure_ascii=False)
+                              + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            self._fsync_dir()
+        return song
+
+    def _read_channel_songs_locked(self) -> list[dict]:
+        songs = []
+        try:
+            lines = self.channel_songs_path.read_text(
+                encoding="utf-8").splitlines()
+        except OSError:
+            return songs
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict):
+                songs.append(item)
+        return songs
+
+    def list_channel_songs(self, limit: int = 20) -> dict:
+        """Captured music-channel songs: total count + most recent first."""
+        with self._locked():
+            songs = self._read_channel_songs_locked()
+        recent = list(reversed(songs))[:max(0, int(limit))]
+        return {"count": len(songs), "songs": recent}
+
+
+
     def record_channel_post(self, post: dict) -> dict | None:
         """Record channel identity from a channel_post, metadata only.
 

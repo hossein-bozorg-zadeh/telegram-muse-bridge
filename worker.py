@@ -110,10 +110,10 @@ def _load_tg_client():
 
 
 # -- voice replies (on request only, never the default) -------------------
-# Optional TTS: set TTS_CMD to a command that accepts
+# Optional English TTS: set TTS_CMD to a command that accepts
 # `speak --output <file> [--voice <id>] --speed 105 --text-stdin`.
-# Persian replies stay text-only (many TTS engines lack Persian) and the
-# result says voice was skipped rather than failing the reply.
+# Persian-dominant replies route to local pocket TTS (below) when
+# installed; a TTS failure is reported, never fails the text reply.
 _TTS_CMD = os.environ.get("TTS_CMD", "tts")
 _VOICE_ID = os.environ.get("TTS_VOICE_ID", "")
 _VOICE_PITCH = os.environ.get("TTS_PITCH", "")
@@ -125,25 +125,148 @@ def _strip_markup(text: str) -> str:
     return text.replace("*", "").replace("`", "").strip()
 
 
+# Optional Persian TTS via a local pocket-tts-farsi-v2 ONNX install
+# (mehdi-hf/pocket-tts-farsi-v2, CC BY-NC 4.0 — non-commercial; the
+# model is NOT included in this repo, download it yourself). Point
+# POCKET_TTS_DIR at a directory containing venv/bin/python,
+# runtime/scripts/tts_onnx.py and runtime/voices/female_narration.wav
+# (a <=5 s reference voice for cloning; seed via POCKET_TTS_SEED).
+# Cold subprocess ~11-15 s for a short sentence (model load dominates),
+# ~1.1 GB RAM; only on request, never the default.
+# Pronunciation lexicon: diacritics are ignored by the pocket G2P, so
+# corrections are phoneme overrides in its _PRON_FIX table, e.g.
+# Amol = ?Amol (bare final L, no ezafe): G2P ?Amel / ?Amole1 -> ?Amol;
+# in هوای آمل the ezafe stays on هوای (havAye1 ?Amol).
+_LATIN_RE = re.compile(r"[A-Za-z]")
+_POCKET_DIR = Path(os.environ.get(
+    "POCKET_TTS_DIR", Path.home() / "persian-tts-pocket"))
+_POCKET_SEED = os.environ.get("POCKET_TTS_SEED", "42")
+_POCKET_VOICE = os.environ.get("POCKET_TTS_VOICE", "female_narration.wav")
+_POCKET_CHUNK_CHARS = 240
+_POCKET_MAX_CHARS = 1200
+
+
+def _prepare_persian_tts_text(text: str) -> str:
+    """Clean Persian reply text for pocket TTS.
+
+    Drops emoji/symbols the G2P cannot read (keeps Persian, Latin words,
+    digits, basic punctuation, ZWNJ) and caps length at a sentence
+    boundary so a long reply cannot turn into a multi-minute synthesis.
+    Pronunciation fixes are phoneme overrides in the G2P (see above).
+    """
+    text = re.sub(r"[^\u0600-\u06FF\u200cA-Za-z0-9\s.!?؟،؛:؛()\-]", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > _POCKET_MAX_CHARS:
+        cut = text[:_POCKET_MAX_CHARS]
+        boundary = max(cut.rfind(mark) for mark in ".!?؟")
+        text = cut[:boundary + 1] if boundary > 200 else cut
+    return text.strip()
+
+
+def _chunk_persian_text(text: str, limit: int = _POCKET_CHUNK_CHARS) -> list[str]:
+    """Split into <=limit-char chunks at sentence, then phrase, breaks."""
+    chunks, current = [], ""
+    for sentence in re.split(r"(?<=[.!?؟])\s+", text):
+        pieces = [sentence] if len(sentence) <= limit else re.split(
+            r"(?<=[،؛:])\s+", sentence)
+        for piece in pieces:
+            while len(piece) > limit:
+                head, piece = piece[:limit], piece[limit:]
+                chunks.append(head.strip())
+            if current and len(current) + 1 + len(piece) > limit:
+                chunks.append(current.strip())
+                current = piece
+            else:
+                current = f"{current} {piece}".strip()
+    if current.strip():
+        chunks.append(current.strip())
+    return [c for c in chunks if c]
+
+
+def _is_persian_dominant(text: str) -> bool:
+    persian = len(_PERSIAN_RE.findall(text))
+    return persian > 0 and persian >= len(_LATIN_RE.findall(text))
+
+
+def _run(runner, argv, inp=None, timeout=180):
+    if runner is not None:
+        return runner(argv, inp)
+    return subprocess.run(argv, input=inp, capture_output=True, text=True,
+                          timeout=timeout)
+
+
+def _generate_persian_voice_file(spoken: str, *, runner, out_dir: Path,
+                                 stamp: int) -> Path:
+    text = _prepare_persian_tts_text(spoken)
+    if not text:
+        raise ValueError("nothing to speak")
+    python = _POCKET_DIR / "venv/bin/python"
+    script = _POCKET_DIR / "runtime/scripts/tts_onnx.py"
+    voice = _POCKET_DIR / "runtime/voices" / _POCKET_VOICE
+    if runner is None and not (python.is_file() and script.is_file()
+                               and voice.is_file()):
+        raise RuntimeError("pocket Persian TTS not installed at "
+                           f"{_POCKET_DIR}")
+    wavs = []
+    for index, chunk in enumerate(_chunk_persian_text(text)):
+        wav = out_dir / f"reply-{stamp}-fa{index}.wav"
+        # Cold model load ~11-15 s; synthesis ~2x audio length. Generous
+        # per-chunk timeout so a slow chunk is not killed mid-sentence.
+        proc = _run(runner, [str(python), str(script), chunk, str(voice),
+                             str(wav), "--seed", _POCKET_SEED],
+                    timeout=300)
+        if getattr(proc, "returncode", 1) != 0 or not wav.is_file():
+            raise RuntimeError(
+                "pocket Persian tts failed: "
+                f"{(getattr(proc, 'stderr', '') or '')[:200]}")
+        wavs.append(wav)
+    ogg = out_dir / f"reply-{stamp}.ogg"
+    if len(wavs) == 1:
+        proc = _run(runner, ["ffmpeg", "-y", "-i", str(wavs[0]),
+                             "-c:a", "libopus", "-b:a", "32k", str(ogg)])
+    else:
+        listing = out_dir / f"reply-{stamp}-fa.txt"
+        listing.write_text(
+            "".join(f"file '{wav.name}'\n" for wav in wavs),
+            encoding="utf-8")
+        proc = _run(runner, ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                             "-i", str(listing), "-c:a", "libopus",
+                             "-b:a", "32k", str(ogg)])
+        listing.unlink(missing_ok=True)
+    if getattr(proc, "returncode", 1) != 0 or not ogg.is_file():
+        raise RuntimeError(
+            f"ffmpeg opus conversion failed: "
+            f"{(getattr(proc, 'stderr', '') or '')[:200]}")
+    for wav in wavs:
+        wav.unlink(missing_ok=True)
+    return ogg
+
+
 def generate_voice_file(text: str, *, runner=None,
                         out_dir: Path | None = None) -> Path:
-    """Synthesize reply text to an OGG/Opus voice file under workspace."""
+    """Synthesize reply text to an OGG/Opus voice file.
+
+    Persian-dominant text routes to local pocket TTS; everything else
+    keeps the TTS_CMD route. Mixed text follows the dominant script
+    (Latin words inside a Persian reply may be dropped or mangled by
+    the Persian G2P; a stray Persian word in an English reply stays
+    on the English route).
+    """
     spoken = _strip_markup(text)
     if not spoken:
         raise ValueError("nothing to speak")
-    if _PERSIAN_RE.search(spoken):
-        raise ValueError("Persian voice replies are not supported by TTS yet")
     out_dir = out_dir or (Path(__file__).resolve().parent / "voice")
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = int(time.time() * 1000)
+    if _is_persian_dominant(spoken):
+        return _generate_persian_voice_file(
+            spoken, runner=runner, out_dir=out_dir, stamp=stamp)
     mp3 = out_dir / f"reply-{stamp}.mp3"
-    run = runner or (lambda argv, inp: subprocess.run(
-        argv, input=inp, capture_output=True, text=True, timeout=180))
     argv = [_TTS_CMD, "speak", "--output", str(mp3), "--speed", "105",
             "--text-stdin"]
     if _VOICE_ID:
         argv[3:3] = ["--voice", _VOICE_ID]
-    proc = run(argv, spoken)
+    proc = _run(runner, argv, spoken)
     if getattr(proc, "returncode", 1) != 0 or not mp3.is_file():
         raise RuntimeError(
             f"tts failed: {(getattr(proc, 'stderr', '') or '')[:200]}")
@@ -151,10 +274,10 @@ def generate_voice_file(text: str, *, runner=None,
     ff = ["ffmpeg", "-y", "-i", str(mp3)]
     if _VOICE_PITCH:
         ff += ["-af", f"rubberband=pitch={_VOICE_PITCH}"]
-    proc = run(ff + ["-c:a", "libopus", str(ogg)], None)
+    proc = _run(runner, ff + ["-c:a", "libopus", str(ogg)], None)
     if getattr(proc, "returncode", 1) != 0 or not ogg.is_file():
         # Pitch lift is cosmetic; fall back to a plain conversion.
-        proc = run(["ffmpeg", "-y", "-i", str(mp3), "-c:a", "libopus",
+        proc = _run(runner, ["ffmpeg", "-y", "-i", str(mp3), "-c:a", "libopus",
                     str(ogg)], None)
     if getattr(proc, "returncode", 1) == 0 and ogg.is_file():
         mp3.unlink(missing_ok=True)
@@ -374,8 +497,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--parse-mode", choices=["HTML", "MarkdownV2"],
                    help="formatted reply; plain-text fallback on parse error")
     p.add_argument("--voice", action="store_true",
-                   help="also send a spoken voice note (English TTS only; "
-                        "Persian stays text). Only when Owner asks.")
+                   help="also send a spoken voice note (English via TTS_CMD; "
+                        "Persian via local pocket TTS). Only when Owner asks.")
 
     p = sub.add_parser("forward",
                        help="forward an approved-contact record to Owner")
@@ -389,6 +512,10 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=help_text)
         p.add_argument("user_id", type=int)
     sub.add_parser("list-contacts")
+
+    p = sub.add_parser("list-channel-songs",
+                       help="captured music-channel songs (count + recent)")
+    p.add_argument("--limit", type=int, default=20)
 
     p = sub.add_parser("allow-group",
                        help="allowlist a group after owner confirmation")
@@ -488,6 +615,9 @@ def main(argv: list[str] | None = None) -> int:
         result = {"contacts": store.list_contacts(),
                   "summary": store.contacts_summary(),
                   "approved_contact_ids": cfg.approved_contact_ids}
+    elif args.command == "list-channel-songs":
+        result = {"ok": True, **store.list_channel_songs(args.limit),
+                  "music_channel_ids": cfg.music_channel_ids}
     elif args.command == "allow-group":
         result = cfg.allow_group(args.chat_id, args.title)
     elif args.command == "handled":

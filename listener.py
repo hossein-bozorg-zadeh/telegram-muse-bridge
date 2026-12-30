@@ -174,7 +174,8 @@ class Listener:
         """Apply policy + durable ingest for a batch. Returns counters."""
         cfg = self.config_loader()
         counters = {"queued": 0, "dropped": 0, "duplicates": 0, "adopted": 0,
-                    "commands": 0, "channel_posts": 0}
+                    "commands": 0, "channel_posts": 0,
+                    "channel_songs": 0}
         # Inline queries expire within seconds and the user is staring at
         # an empty result panel, so answer them FIRST, before instant
         # commands / media signals in the same batch make their own API
@@ -284,10 +285,13 @@ class Listener:
                     counters["duplicates" if result["duplicate"]
                              else "dropped"] += 1
                 continue
-            # Channel posts (bot is a channel admin): discovery only.
-            # Record channel identity metadata, never queue/wake/reply —
-            # a busy channel must not burn agent tokens. Bot API gives no
-            # channel history; only new posts arrive here.
+            # Channel posts (bot is a channel admin): discovery only,
+            # except allowlisted music channels (music_channel_ids in
+            # local.json), whose audio metadata is appended to
+            # state/channel_songs.jsonl for later matching (e.g. Spotify).
+            # Never queue/wake/reply — a busy channel must not burn
+            # agent tokens. Bot API gives no channel history; only new
+            # posts arrive here.
             channel_post = update.get("channel_post")
             if isinstance(channel_post, dict):
                 result = self.store.ingest(
@@ -297,6 +301,10 @@ class Listener:
                     continue
                 self.store.record_channel_post(channel_post)
                 counters["channel_posts"] += 1
+                song = self.store.record_channel_song(
+                    channel_post, cfg.music_channel_ids)
+                if song and not song.get("duplicate"):
+                    counters["channel_songs"] += 1
                 continue
             record = normalize_update(update)
             if record is None:

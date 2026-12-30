@@ -29,7 +29,10 @@ Telegram Bot API. **Stdlib-only Python** — no third-party dependencies.
   discovery notice for the owner instead of answering.
 - **Inline mode** — `@your_bot question` works in any chat, even where
   the bot is not a member: the owner picks the "Ask Assistant" result
-  and the answer is edited into that message.
+  and the answer is edited into that message. Recommended agent-side
+  rule: after a successful inline edit, also send the full question +
+  answer to the owner's bot DM, so nothing answered in other chats is
+  lost from the owner's own history (skip trivial one-liners).
 - **Guest Chat Mode ready** — `guest_message` updates are handled
   (ordinary questions only, answered in the asker's language, no private
   information). Enabling the mode itself is a BotFather setting and may
@@ -44,6 +47,12 @@ Telegram Bot API. **Stdlib-only Python** — no third-party dependencies.
   `/help`, `/status`, `/cancel`, `/contacts`, `/approve`, `/decline`,
   `/revoke`, `/channels`, `/post`) are answered by the listener without
   waking the assistant.
+- **Music-channel capture** — allowlist channel IDs in
+  `music_channel_ids` and new audio posts' metadata (performer/title/
+  file name/caption, deduped, no file IDs) is appended to
+  `state/channel_songs.jsonl` for later matching (e.g. to a Spotify
+  playlist). Other channels stay discovery-only; the bot never replies
+  in a channel. `worker.py list-channel-songs` shows count + recent.
 - **Media** — photos, documents, and voice notes are preserved with file
   IDs and metadata for the worker to download/transcribe before
   answering. Outgoing attachments are guarded: allowed-root-only, with
@@ -114,9 +123,20 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
    `python3 worker.py claim --slim`, and answer with
    `python3 worker.py reply ...`. See `worker.py --help`.
 
-Optional voice replies: set `TTS_CMD` to a TTS command accepting
+Optional voice replies (on request only, never the default): set
+`TTS_CMD` to a TTS command accepting
 `speak --output <file> [--voice <id>] --speed 105 --text-stdin`
-(ffmpeg converts to OGG/Opus). Persian replies stay text-only.
+(ffmpeg converts to OGG/Opus). Persian-dominant replies route to a
+local [pocket-tts-farsi-v2](https://huggingface.co/mehdi-hf/pocket-tts-farsi-v2)
+ONNX install instead: point `POCKET_TTS_DIR` at a directory with
+`venv/bin/python`, `runtime/scripts/tts_onnx.py`, and a reference
+voice WAV in `runtime/voices/` (`POCKET_TTS_VOICE`, default
+`female_narration.wav`; `POCKET_TTS_SEED`, default 42). The model is
+**not included** — it is CC BY-NC 4.0 (non-commercial), download it
+yourself; expect ~11–15 s cold generation and ~1.1 GB RAM per note.
+Pronunciation fixes are phoneme overrides in the pocket G2P's
+`_PRON_FIX` table (diacritics are ignored), e.g. Amol = `?Amol` with a
+bare final L and no ezafe.
 
 ## Tests
 
