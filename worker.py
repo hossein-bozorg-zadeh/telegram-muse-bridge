@@ -408,13 +408,21 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     if message_thread_id is None and record:
         message_thread_id = record.get("message_thread_id")
     client = client or _load_tg_client()
-    sent = client.send_message(
-        chat_id, text, reply_to_message_id=message_id,
-        message_thread_id=message_thread_id, parse_mode=parse_mode)
     voice_result = None
+    sent = None
     if voice:
-        # Voice is an extra on top of the text reply; a TTS/send failure
-        # must not un-handle the reply or cause a duplicate text resend.
+        # Explicit voice request: voice must not look like a text-only
+        # reply. Persian pocket TTS is slow (cold model load per chunk;
+        # a long poem can take minutes), so ack first, generate, send
+        # the voice note, and only then send the full text. On
+        # TTS/send failure, send the text with an explicit failure
+        # note instead of silently falling back to text-only.
+        persian = _is_persian_dominant(_strip_markup(text))
+        if persian:
+            client.send_message(
+                chat_id, "دارم ویسش رو آماده می‌کنم… 🎙️",
+                reply_to_message_id=message_id,
+                message_thread_id=message_thread_id)
         try:
             voice_path = generate_voice_file(text, runner=voice_runner)
             voice_sent = client.send_voice(
@@ -424,6 +432,20 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
                             "message_id": voice_sent.get("message_id")}
         except Exception as exc:
             voice_result = {"ok": False, "error": str(exc)[:300]}
+        sent = client.send_message(
+            chat_id, text, reply_to_message_id=message_id,
+            message_thread_id=message_thread_id, parse_mode=parse_mode)
+        if not voice_result["ok"]:
+            client.send_message(
+                chat_id,
+                "ویس ساخته نشد، متن رو فرستادم 🐱" if persian else
+                "Voice generation failed, so I sent the text instead 🐱",
+                reply_to_message_id=message_id,
+                message_thread_id=message_thread_id)
+    else:
+        sent = client.send_message(
+            chat_id, text, reply_to_message_id=message_id,
+            message_thread_id=message_thread_id, parse_mode=parse_mode)
     handled = store.mark_handled(update_id, token)
     logged = append_conversation_log(
         log_path or conversation_log_path(cfg), record, text, chat_id)

@@ -317,10 +317,14 @@ Voice is on request only, never the default reply mode.
   G2P's `_PRON_FIX` table (diacritics are ignored by the G2P), e.g.
   Amol = `?Amol` — bare final L, no ezafe. Add corrections there as
   you find them.
+- **Ordering**: an explicit voice request never looks text-only.
+  Persian replies ack first («دارم ویسش رو آماده می‌کنم… 🎙️»), then
+  send the voice note, then the full text; if synthesis fails, the
+  text is sent with an explicit failure note instead of silently.
 
 ## Tests
 
-Offline, no network, no token — 122 tests:
+Offline, no network, no token — 123 tests:
 
 ```bash
 python3 -m unittest discover -s tests
