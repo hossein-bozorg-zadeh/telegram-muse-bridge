@@ -1,0 +1,17 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Offline tests (no token, no network)
+        run: python3 -m unittest discover -s tests -v
+      - name: Secret scan (basic)
+        run: |
+          ! grep -RInE 'bot[0-9]{8,}:[A-Za-z0-9_-]{30,}|hsurr:' --exclude-dir=.git --exclude-dir=.github . || (echo "possible secret"; exit 1)
