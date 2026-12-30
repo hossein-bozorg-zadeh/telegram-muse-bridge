@@ -79,6 +79,19 @@ class FakeClient:
                            parse_mode, kwargs.get("buttons")))
         return [{"message_id": 999}]
 
+    def send_poll(self, chat_id, question, options, **kwargs):
+        self.calls.append(("sendPoll", chat_id, question, options, kwargs))
+        return {"message_id": 1003, "poll": {"id": "p1"}}
+
+    def send_document(self, chat_id, path, caption=None, **kwargs):
+        self.calls.append(("sendDocument", chat_id, str(path), caption))
+        return {"message_id": 1002}
+
+    def download_file(self, dest, file_id=None, **kwargs):
+        Path(dest).write_bytes(b"fake-audio")
+        self.calls.append(("downloadFile", str(dest), file_id))
+        return dest
+
     def send_voice(self, chat_id, path, caption=None,
                    reply_to_message_id=None, message_thread_id=None):
         self.calls.append(("sendVoice", chat_id, str(path)))
@@ -2819,3 +2832,670 @@ class TestMtprotoDisabledByDefault(unittest.TestCase):
             src = (BRIDGE_DIR / name).read_text(encoding="utf-8")
             self.assertNotIn("mtproto_client", src, name)
             self.assertNotIn("telethon", src.lower(), name)
+
+
+class GapBatch12Tests(unittest.TestCase):
+    """Rich/RTL/splitter + polls/etc/reactions/album (2026-12-30)."""
+
+    def _client(self, handler):
+        calls = []
+        def transport(method, payload, files):
+            calls.append((method, payload))
+            return handler(method, payload)
+        return tg.TelegramClient(transport=transport), calls
+
+    def test_fence_aware_splitter(self):
+        text = "intro\n```python\n" + "x = 1\n" * 40 + "```\noutro"
+        chunks = tg.chunk_text(text, limit=120)
+        self.assertTrue(all(len(c) <= 120 for c in chunks))
+        for c in chunks:
+            self.assertEqual(c.count("```") % 2, 0, c)
+        self.assertTrue(any(c.startswith("```python") for c in chunks[1:]))
+
+    def test_rich_send_and_rtl(self):
+        client, calls = self._client(
+            lambda m, p: {"message_id": 7})
+        out = client.send_message(1, "# سلام\n|a|b|", rich=True)
+        self.assertEqual(out[0]["message_id"], 7)
+        self.assertEqual(calls[0][0], "sendRichMessage")
+        self.assertTrue(calls[0][1]["rich_message"]["is_rtl"])
+        self.assertTrue(tg.is_rtl_text("سلام دنیا"))
+        self.assertTrue(tg.apply_auto_rtl("سلام").startswith("\u200f"))
+        self.assertTrue(tg.looks_rich("# title"))
+
+    def test_rich_fallback_not_429(self):
+        def handler(method, payload):
+            if method == "sendRichMessage":
+                raise tg.TelegramError("method not found", error_code=404)
+            return {"message_id": 8}
+        client, calls = self._client(handler)
+        out = client.send_message(1, "# hi", rich=True)
+        self.assertEqual(out[0]["message_id"], 8)
+        self.assertEqual([c[0] for c in calls],
+                         ["sendRichMessage", "sendMessage"])
+        def handler429(method, payload):
+            raise tg.RateLimitError(9)
+        client2, calls2 = self._client(handler429)
+        with self.assertRaises(tg.RateLimitError):
+            client2.send_message(1, "# hi", rich=True)
+        self.assertEqual(len(calls2), 1)  # no fallback send after 429
+
+    def test_poll_location_dice_contact_pin_copy_media_group(self):
+        client, calls = self._client(lambda m, p: {"message_id": 3})
+        client.send_poll(1, "Q?", ["a", "b"], quiz=True, correct_option_id=1)
+        client.stop_poll(1, 3)
+        client.send_location(1, 36.5, 52.6)
+        client.send_venue(1, 36.5, 52.6, "T", "Addr")
+        client.send_dice(1, "🎯")
+        client.send_contact(1, "+98", "A")
+        client.pin_message(1, 3); client.unpin_message(1, 3)
+        client.copy_message(1, 2, 3)
+        client.send_media_group(1, [{"type": "photo", "media": "f1"},
+                                    {"type": "photo", "media": "f2"}],
+                                caption="cap")
+        methods = [c[0] for c in calls]
+        self.assertEqual(methods, ["sendPoll", "stopPoll", "sendLocation",
+            "sendVenue", "sendDice", "sendContact", "pinChatMessage",
+            "unpinChatMessage", "copyMessage", "sendMediaGroup"])
+        self.assertEqual(calls[0][1]["type"], "quiz")
+        self.assertEqual(calls[-1][1]["media"][0]["caption"], "cap")
+        with self.assertRaises(ValueError):
+            client.send_poll(1, "Q", ["only"])
+        with self.assertRaises(ValueError):
+            client.send_media_group(1, [{"type": "photo", "media": "f"}])
+
+    def test_album_coalesce_and_normalize(self):
+        from bridge_lib import coalesce_album_updates
+        def album(uid, mid):
+            return {"update_id": uid, "message": {
+                "message_id": mid, "media_group_id": "g1",
+                "chat": {"id": OWNER, "type": "private"},
+                "from": {"id": OWNER, "first_name": "T"},
+                "photo": [{"file_id": f"f{mid}", "file_size": 10}]}}
+        merged = coalesce_album_updates([album(1, 10), album(2, 11),
+                                         update(3)])
+        self.assertTrue(merged[1]["_album_merged"])
+        record = normalize_update(merged[0])
+        self.assertEqual(record["media_group_id"], "g1")
+        self.assertEqual(len(record["album"]), 2)
+
+    def test_reaction_and_poll_events_policy(self):
+        from bridge_lib import (event_decision, normalize_poll_update,
+                                normalize_reaction_update)
+        cfg = make_cfg()
+        rec = normalize_reaction_update({"update_id": 1, "message_reaction": {
+            "chat": {"id": GROUP, "type": "supergroup"}, "message_id": 5,
+            "user": {"id": STRANGER, "first_name": "S"},
+            "old_reaction": [], "new_reaction": [
+                {"type": "emoji", "emoji": "❤️"}]}})
+        self.assertEqual(event_decision(rec, cfg), ("queue", "reaction"))
+        self.assertIn("❤️", rec["text"])
+        rec2 = normalize_reaction_update({"update_id": 2, "message_reaction": {
+            "chat": {"id": -1, "type": "supergroup"}, "message_id": 5,
+            "user": {"id": STRANGER}, "old_reaction": [],
+            "new_reaction": [{"type": "emoji", "emoji": "👍"}]}})
+        self.assertEqual(event_decision(rec2, cfg)[0], "drop")
+        vote = normalize_poll_update({"update_id": 3, "poll_answer": {
+            "poll_id": "p1", "user": {"id": OWNER}, "option_ids": [1]}})
+        self.assertEqual(event_decision(vote, cfg), ("queue", "poll_answer"))
+
+    def test_config_toggles(self):
+        cfg = make_cfg()
+        self.assertTrue(cfg.rich_messages); self.assertTrue(cfg.auto_rtl)
+        cfg2 = make_cfg(rich_messages=False, auto_rtl=False)
+        self.assertFalse(cfg2.rich_messages); self.assertFalse(cfg2.auto_rtl)
+
+class GapBatch34Tests(TempStoreMixin, unittest.TestCase):
+    """Doctor/latency + video/transcribe/stream/export (2026-12-30)."""
+
+    def test_doctor_and_latency(self):
+        from bridge_lib import doctor_report
+        cfg = make_cfg(state_dir=str(self.state_dir))
+        self.store.write_heartbeat({"ts": time.time(), "pid": 1})
+        self.store.record_latency("ack_reaction_ms", 10)
+        self.store.record_latency("ack_reaction_ms", 30)
+        report = doctor_report(cfg, self.store)
+        names = {c["name"]: c for c in report["checks"]}
+        self.assertTrue(names["owners"]["ok"])
+        self.assertTrue(names["heartbeat"]["ok"])
+        self.assertEqual(report["latency"]["ack_reaction_ms"]["count"], 2)
+        bad = doctor_report(make_cfg(owner_ids=[],
+                                     state_dir=str(self.state_dir)),
+                            self.store, now=time.time() + 10000)
+        self.assertFalse(bad["ok"])
+        self.assertTrue(any(c["fix"] for c in bad["checks"]))
+
+    def test_stream_chunks_and_reply(self):
+        from bridge_lib import stream_chunks
+        chunks = stream_chunks("line\n" * 500)
+        self.assertLessEqual(len(chunks), 8)
+        self.assertTrue(all(len(c) <= 4096 for c in chunks))
+        cfg = make_cfg(state_dir=str(self.state_dir))
+        rec = normalize_update(update(1)); rec["reason"] = "owner_private"
+        rec["is_owner"] = True
+        self.store.ingest(1, rec)
+        claim = self.store.claim(1)
+        client = FakeClient()
+        out = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            text="word " * 400, client=client, stream=True,
+            sleep=lambda _: None,
+            log_path=Path(self.tmp.name) / "c.md")
+        self.assertTrue(out["ok"], out)
+        self.assertTrue(any(c[0] == "editMessageText"
+                            for c in client.calls))
+        self.assertIn("reply_stream_ms", self.store.latency_stats())
+
+    def test_export_button_and_callback(self):
+        cfg = make_cfg(state_dir=str(self.state_dir))
+        rec = normalize_update(update(2)); rec["reason"] = "owner_private"
+        rec["is_owner"] = True
+        self.store.ingest(2, rec)
+        claim = self.store.claim(1)
+        client = FakeClient()
+        out = worker.do_reply(
+            self.store, cfg, update_id=2, token=claim["claim_token"],
+            text="long " * 400, client=client,
+            log_path=Path(self.tmp.name) / "c.md")
+        self.assertTrue(out.get("export_button"), out)
+        self.assertIsNotNone(self.store.export_path(2))
+        listener = Listener(FakeClient(), self.store, lambda: cfg)
+        cb = {"update_id": 3, "callback_query": {
+            "id": "cb1", "from": {"id": OWNER},
+            "data": "pishi:export:2",
+            "message": {"message_id": 9,
+                        "chat": {"id": OWNER, "type": "private"}}}}
+        listener.process_updates([cb])
+        self.assertTrue(any(c[0] == "sendDocument"
+                            for c in listener.client._client.calls))
+        # stranger cannot export
+        cb2 = {"update_id": 4, "callback_query": {
+            "id": "cb2", "from": {"id": STRANGER},
+            "data": "pishi:export:2",
+            "message": {"message_id": 9,
+                        "chat": {"id": STRANGER, "type": "private"}}}}
+        listener.process_updates([cb2])
+        docs = [c for c in listener.client._client.calls
+                if c[0] == "sendDocument"]
+        self.assertEqual(len(docs), 1)
+
+    def test_video_frames_fake_runner_and_transcribe(self):
+        from bridge_lib import extract_video_frames, transcribe_file
+        src = Path(self.tmp.name) / "clip.mp4"; src.write_bytes(b"x")
+        def runner(argv):
+            out = Path(argv[-1].replace("%02d", "01"))
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_bytes(b"jpg")
+            class P: returncode = 0; stderr = ""; stdout = ""
+            return P()
+        out = extract_video_frames(src, Path(self.tmp.name) / "f",
+                                   count=2, runner=runner)
+        self.assertTrue(out["ok"], out)
+        self.assertFalse(extract_video_frames(
+            Path(self.tmp.name) / "no.mp4", Path(self.tmp.name))["ok"])
+        audio = Path(self.tmp.name) / "a.ogg"; audio.write_bytes(b"x")
+        def trunner(argv):
+            class P: returncode = 0; stderr = ""; stdout = "سلام"
+            return P()
+        got = transcribe_file(audio, command="fake {file} {language}",
+                              runner=trunner)
+        self.assertEqual(got["text"], "سلام")
+        self.assertFalse(make_cfg().auto_transcribe)  # off by default
+
+    def test_set_transcript(self):
+        rec = normalize_update(update(5, text="", voice={
+            "file_id": "v1", "duration": 3}))
+        rec["reason"] = "owner_private"; rec["is_owner"] = True
+        self.store.ingest(5, rec)
+        self.assertTrue(self.store.set_transcript(5, "متن", "fake"))
+        got = self.store.get_record(5)
+        self.assertEqual(got["transcript"], "متن")
+        self.assertFalse(got["needs_transcription"])
+
+class GapBatch56Tests(TempStoreMixin, unittest.TestCase):
+    """Batch5 owner commands + batch6 failure injection (2026-12-30)."""
+
+    def _listener(self, cfg=None):
+        cfg = cfg or make_cfg(state_dir=str(self.state_dir))
+        client = FakeClient()
+        return Listener(client, self.store, lambda: cfg), cfg
+
+    def _sent(self, listener):
+        return [c[2] for c in listener.client._client.calls
+                if c[0] == "sendMessage"]
+
+    def test_owner_commands_parse_and_nonowner_ignored(self):
+        for cmd in ("/today", "/goals", "/search x", "/lock", "/quiz",
+                    "/note hi", "/version", "/ping", "/language fa",
+                    "/approvals"):
+            self.assertIsNotNone(parse_owner_command(cmd), cmd)
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, from_id=STRANGER,
+                                         text="/lock")])
+        from owner_commands import OwnerCommands
+        self.assertFalse(OwnerCommands(self.state_dir, cfg).write_locked())
+
+    def test_ping_version_language_lock_unlock(self):
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, text="/ping"),
+                                  update(2, text="/version"),
+                                  update(3, text="/language fa"),
+                                  update(4, text="/lock")])
+        sent = self._sent(listener)
+        self.assertTrue(any("Pong" in s or "پونگ" in s for s in sent))
+        self.assertTrue(any("1.6.0" in s for s in sent))
+        from owner_commands import OwnerCommands
+        oc = OwnerCommands(self.state_dir, cfg)
+        self.assertEqual(oc.language(), "fa")
+        self.assertTrue(oc.write_locked())
+        listener.process_updates([update(5, text="/unlock")])
+        self.assertFalse(oc.write_locked())
+
+    def test_lock_blocks_worker_reply_and_note(self):
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, text="/lock"),
+                                  update(2, text="/note secret")])
+        from owner_commands import OwnerCommands
+        self.assertEqual(OwnerCommands(self.state_dir, cfg).notes(), [])
+        rec = normalize_update(update(3)); rec["reason"] = "owner_private"
+        rec["is_owner"] = True
+        self.store.ingest(3, rec); claim = self.store.claim(1)
+        out = worker.do_reply(self.store, cfg, update_id=3,
+                              token=claim["claim_token"], text="hi",
+                              client=FakeClient(),
+                              log_path=Path(self.tmp.name) / "c.md")
+        self.assertFalse(out["ok"]); self.assertIn("write lock", out["error"])
+        out = worker.do_reply(self.store, cfg, update_id=3,
+                              token=claim["claim_token"], text="hi",
+                              client=FakeClient(), override_lock=True,
+                              log_path=Path(self.tmp.name) / "c.md")
+        self.assertTrue(out["ok"], out)
+
+    def test_note_search_goals_today_approvals(self):
+        home = Path(self.tmp.name) / "home"
+        (home / "workspace/goals/g1").mkdir(parents=True)
+        (home / "workspace/goals/g1/GOAL.md").write_text("# Learn piano\n")
+        (home / "MEMORY.md").write_text("Amol weather note\n")
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       search_paths=[str(home / "MEMORY.md")],
+                       goals_dir=str(home / "workspace/goals"))
+        listener, _ = self._listener(cfg)
+        listener.process_updates([
+            update(1, text="/note buy tea"), update(2, text="/note list"),
+            update(3, text="/search Amol"), update(4, text="/goals"),
+            update(5, text="/today"), update(6, text="/approvals")])
+        sent = "\n".join(self._sent(listener))
+        self.assertIn("buy tea", sent); self.assertIn("Amol weather", sent)
+        self.assertIn("Learn piano", sent); self.assertIn("Today", sent)
+        self.assertIn("read-only", sent.lower())
+        self.assertIn("never approves", sent)
+
+    def test_preview_confirm_post_and_note_clear(self):
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       preview_confirm_writes=True)
+        listener, _ = self._listener(cfg)
+        listener.process_updates([update(1, text="/note keep"),
+                                  update(2, text="/confirm")])
+        from owner_commands import OwnerCommands
+        oc = OwnerCommands(self.state_dir, cfg)
+        self.assertEqual(len(oc.notes()), 1)
+        listener.process_updates([update(3, text="/note clear"),
+                                  update(4, text="/cancel-preview")])
+        self.assertEqual(len(oc.notes()), 1)  # dropped, not cleared
+        listener.process_updates([update(5, text="/note clear"),
+                                  update(6, text="/confirm")])
+        self.assertEqual(oc.notes(), [])
+
+    def test_quiz_sends_poll(self):
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, text="/quiz")])
+        self.assertTrue(any(c[0] == "sendPoll"
+                            for c in listener.client._client.calls))
+
+    def test_failure_injection_corrupt_state_and_429(self):
+        # Corrupt local files degrade honestly, never crash commands.
+        (self.state_dir / "write_lock.json").write_text("{broken")
+        (self.state_dir / "pending_approvals.json").write_text("nope")
+        (self.state_dir / "notes.jsonl").write_text("{bad\n")
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, text="/approvals"),
+                                  update(2, text="/ping"),
+                                  update(3, text="/note list")])
+        self.assertTrue(self._sent(listener))
+        # 429 on instant command: logged, no retry loop, no crash.
+        class RateLimited(FakeClient):
+            def send_message(self, *a, **k):
+                raise tg.RateLimitError("slow down", retry_after=30)
+        listener2 = Listener(RateLimited(), self.store, lambda: cfg)
+        listener2.process_updates([update(4, text="/ping")])
+        # Send failure in worker reply: not marked handled blindly.
+        rec = normalize_update(update(5)); rec["reason"] = "owner_private"
+        rec["is_owner"] = True
+        self.store.ingest(5, rec); claim = self.store.claim(1)
+        class Boom(FakeClient):
+            def send_message(self, *a, **k):
+                raise RuntimeError("network down")
+        with self.assertRaises(RuntimeError):
+            worker.do_reply(self.store, cfg, update_id=5,
+                            token=claim["claim_token"], text="hi",
+                            client=Boom(),
+                            log_path=Path(self.tmp.name) / "c.md")
+        # uncertain send is NOT marked handled
+        self.assertNotEqual(self.store.status_info(5).get("status"),
+                            "handled")
+
+class GapBatch78Tests(TempStoreMixin, unittest.TestCase):
+    """Batch7 routing/webhook/mod/ambient + batch8 pairing/rotation/
+    task-board/console/keepawake (2026-12-30)."""
+
+    def _listener(self, cfg=None):
+        cfg = cfg or make_cfg(state_dir=str(self.state_dir))
+        client = FakeClient()
+        client.restrict_chat_member = lambda *a, **k: (
+            client.calls.append(("restrictChatMember", a, k)) or True)
+        client.ban_chat_member = lambda *a, **k: (
+            client.calls.append(("banChatMember", a, k)) or True)
+        client.unban_chat_member = lambda *a, **k: (
+            client.calls.append(("unbanChatMember", a, k)) or True)
+        return Listener(client, self.store, lambda: cfg), cfg
+
+    def _sent(self, listener):
+        return [c[2] for c in listener.client._client.calls
+                if c[0] == "sendMessage"]
+
+    def test_side_chat_routing_labels_records(self):
+        listener, cfg = self._listener()
+        listener.process_updates([update(1, text="/new project-x"),
+                                  update(2, text="hello there"),
+                                  update(3, text="/chats"),
+                                  update(4, text="/main"),
+                                  update(5, text="back home")])
+        claim = self.store.claim(10)
+        labels = [r.get("target_label") for r in claim["records"]]
+        self.assertEqual(labels, ["project-x", "main"])
+        self.assertTrue(any("project-x" in s for s in self._sent(listener)))
+
+    def test_ambient_buffer_opt_in_and_attach(self):
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       ambient_group_buffer=True)
+        listener, _ = self._listener(cfg)
+        listener.process_updates([
+            update(1, chat_id=GROUP, chat_type="supergroup",
+                   from_id=STRANGER, text="ambient chatter one"),
+            update(2, chat_id=GROUP, chat_type="supergroup",
+                   from_id=STRANGER, text="Muse what was said?")])
+        claim = self.store.claim(10)
+        self.assertEqual(len(claim["records"]), 1)
+        ctx = claim["records"][0].get("ambient_context") or []
+        self.assertTrue(any("ambient chatter" in r["text"] for r in ctx))
+        # Default OFF: nothing buffered.
+        listener2, _ = self._listener()
+        listener2.process_updates([
+            update(3, chat_id=GROUP, chat_type="supergroup",
+                   from_id=STRANGER, text="not stored")])
+        from gap78 import AmbientBuffer
+        texts = [r["text"] for r in
+                 AmbientBuffer(self.state_dir).recent(GROUP)]
+        self.assertNotIn("not stored", texts)
+
+    def test_moderation_confirm_first_and_admin_check(self):
+        listener, cfg = self._listener()
+        reply = {"reply_to_message": {
+            "message_id": 50, "text": "spam",
+            "from": {"id": STRANGER, "first_name": "Bad"}}}
+        listener.client._client.member = {
+            "status": "administrator", "can_restrict_members": True}
+        listener.process_updates([
+            update(1, chat_id=GROUP, chat_type="supergroup",
+                   text="/warn", **reply),
+            update(2, chat_id=GROUP, chat_type="supergroup",
+                   text="/mute", **reply)])
+        calls = [c[0] for c in listener.client._client.calls]
+        self.assertNotIn("restrictChatMember", calls)  # confirm first
+        listener.process_updates([
+            update(3, chat_id=GROUP, chat_type="supergroup",
+                   text="/confirm-mod")])
+        calls = [c[0] for c in listener.client._client.calls]
+        self.assertIn("restrictChatMember", calls)
+        self.assertTrue(any("Warning 1" in s for s in self._sent(listener)))
+        # Non-owner cannot moderate; non-admin bot refuses honestly.
+        listener.process_updates([
+            update(4, chat_id=GROUP, chat_type="supergroup",
+                   from_id=STRANGER, text="/kick", **reply)])
+        self.assertNotIn("banChatMember",
+                         [c[0] for c in listener.client._client.calls])
+        listener.client._client.member = {"status": "member"}
+        listener.process_updates([
+            update(5, chat_id=GROUP, chat_type="supergroup",
+                   text="/kick", **reply),
+            update(6, chat_id=GROUP, chat_type="supergroup",
+                   text="/confirm-mod")])
+        self.assertTrue(any("not a group admin" in s
+                            for s in self._sent(listener)))
+
+    def test_summarize_reply_and_keepawake(self):
+        listener, cfg = self._listener()
+        long_text = ("First point here. " + "Filler sentence. " * 20
+                     + "Important decision must ship Friday.")
+        listener.process_updates([
+            update(1, text="/summarize", reply_to_message={
+                "message_id": 9, "text": long_text,
+                "from": {"id": STRANGER, "first_name": "A"}}),
+            update(2, text="/keepawake"), update(3, text="/awake")])
+        sent = "\n".join(self._sent(listener))
+        self.assertIn("Summary", sent)
+        self.assertIn("can't control VM", sent)
+
+    def test_webhook_in_token_and_queue(self):
+        import os as _os
+        from gap78 import make_webhook_handler, serve_localhost
+        import threading, urllib.request, urllib.error
+        _os.environ["TG_WEBHOOK_TOKEN"] = "test-token-78"
+        srv = serve_localhost(make_webhook_handler(self.store), 0)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            def post(token):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/webhook",
+                    data=json.dumps({"source": "github",
+                                     "title": "CI",
+                                     "text": "build ok"}).encode(),
+                    headers={"X-Webhook-Token": token,
+                             "Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status
+                except urllib.error.HTTPError as e:
+                    return e.code
+            self.assertEqual(post("wrong"), 401)
+            self.assertEqual(post("test-token-78"), 200)
+        finally:
+            srv.shutdown(); _os.environ.pop("TG_WEBHOOK_TOKEN", None)
+        claim = self.store.claim(5)
+        self.assertEqual(claim["records"][0]["kind"], "webhook_in")
+        self.assertEqual(claim["records"][0]["target_label"], "github")
+
+    def test_pairing_lock_opt_in(self):
+        from gap78 import PairingLock
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       pairing_lock_enabled=True)
+        listener, _ = self._listener(cfg)
+        listener.process_updates([update(1, text="hello locked")])
+        self.assertEqual(self.store.claim(5)["records"], [])
+        code = PairingLock(self.state_dir).new_code()
+        listener.process_updates([update(2, text=f"/pair {code}"),
+                                  update(3, text="hello unlocked")])
+        claim = self.store.claim(5)
+        self.assertEqual(len(claim["records"]), 1)
+        self.assertIn("unlocked", claim["records"][0]["text"])
+
+    def test_rotation_and_short_memory(self):
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       chat_rotation_messages=2)
+        listener, _ = self._listener(cfg)
+        listener.process_updates([update(1, text="/new topic"),
+                                  update(2, text="first about tea"),
+                                  update(3, text="second about tea"),
+                                  update(4, text="third")])
+        claim = self.store.claim(10)
+        labels = [r.get("target_label") for r in claim["records"]]
+        self.assertEqual(labels[0], "topic")
+        self.assertTrue(any(r.get("rotated_to") for r in claim["records"]))
+        self.assertTrue(claim["records"][-1].get("short_memory"))
+
+    def test_agent_task_board_and_quiet_hours(self):
+        from gap78 import in_quiet_hours, parse_agent_task
+        self.assertTrue(in_quiet_hours("23-7", hour=1))
+        self.assertFalse(in_quiet_hours("23-7", hour=12))
+        task = parse_agent_task("[AGENT-TASK]\nto: pishi\nDo the thing")
+        self.assertEqual(task["headers"]["to"], "pishi")
+        cfg = make_cfg(state_dir=str(self.state_dir),
+                       bot_task_board_enabled=True)
+        listener, _ = self._listener(cfg)
+        bot_msg = update(1, chat_id=GROUP, chat_type="supergroup",
+                         from_id=999, text="[AGENT-TASK]\nReview PR")
+        bot_msg["message"]["from"]["is_bot"] = True
+        listener.process_updates([bot_msg])
+        claim = self.store.claim(5)
+        self.assertEqual(claim["records"][0]["reason"], "agent_task")
+        # Disabled by default: dropped.
+        listener2, _ = self._listener()
+        bot_msg2 = update(2, chat_id=GROUP, chat_type="supergroup",
+                          from_id=999, text="[AGENT-TASK]\nNope")
+        bot_msg2["message"]["from"]["is_bot"] = True
+        listener2.process_updates([bot_msg2])
+        self.assertEqual(self.store.claim(5)["records"], [])
+
+    def test_console_stats_readonly_localhost(self):
+        from gap78 import console_stats, make_console_handler, serve_localhost
+        import threading, urllib.request
+        cfg = make_cfg(state_dir=str(self.state_dir))
+        stats = console_stats(self.store, cfg)
+        self.assertIn("queue", stats)
+        srv = serve_localhost(make_console_handler(self.store, cfg), 0)
+        self.assertEqual(srv.server_address[0], "127.0.0.1")
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/stats", timeout=5) as r:
+                self.assertIn("queue", json.loads(r.read()))
+        finally:
+            srv.shutdown()
+
+    def test_config_defaults_off(self):
+        cfg = make_cfg()
+        for attr in ("ambient_group_buffer", "webhook_in_enabled",
+                     "web_console_enabled", "pairing_lock_enabled",
+                     "bot_task_board_enabled"):
+            self.assertFalse(getattr(cfg, attr), attr)
+        self.assertEqual(cfg.chat_rotation_messages, 0)
+
+
+class Gap9Tests(unittest.TestCase):
+    def test_fast_lane_canned_only_greetings(self):
+        from gap9 import fast_lane_reply
+        self.assertIn("🐱", fast_lane_reply("سلام"))
+        self.assertIn("🐱", fast_lane_reply("Pishi, hello!"))
+        self.assertIsNone(fast_lane_reply("what is the weather in Amol?"))
+        self.assertIsNone(fast_lane_reply("سلام حسین چطوری امروز چه خبر"))
+
+    def test_fast_lane_external_gated(self):
+        from gap9 import fast_lane_external
+        calls = []
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self):
+                return json.dumps({"choices": [{"message":
+                    {"content": "سلام 🐱"}}]}).encode()
+        def opener(req, timeout=None):
+            calls.append(req); return Resp()
+        env = {"TG_FAST_LANE_API_KEY": "k",
+               "TG_FAST_LANE_API_URL": "https://example.com/v1/chat"}
+        self.assertIsNone(fast_lane_external(
+            "hi", enabled=False, env=env, opener=opener))
+        self.assertIsNone(fast_lane_external(
+            "hi", enabled=True, env={}, opener=opener))
+        self.assertEqual(calls, [])
+        self.assertEqual(fast_lane_external(
+            "hi", enabled=True, env=env, opener=opener), "سلام 🐱")
+
+    def test_sticker_receive_and_send_payload(self):
+        rec = normalize_update({"update_id": 1, "message": {
+            "message_id": 5, "date": 1,
+            "chat": {"id": 111, "type": "private"},
+            "from": {"id": 111, "first_name": "O"},
+            "sticker": {"file_id": "STK", "emoji": "🐱",
+                        "set_name": "Cats", "is_animated": True}}})
+        from gap9 import sticker_summary
+        s = sticker_summary(rec["media"])
+        self.assertEqual(s["set_name"], "Cats")
+        self.assertEqual(s["emoji"], "🐱")
+        sent = []
+        client = tg.TelegramClient(
+            transport=lambda method, payload, files=None: sent.append(
+                (method, payload)) or {"message_id": 9})
+        client.send_sticker(111, "STK", emoji="🐱")
+        self.assertEqual(sent[0][0], "sendSticker")
+        client.get_sticker_set("Cats")
+        self.assertEqual(sent[1][0], "getStickerSet")
+
+    def test_screen_honest_stub_and_tool(self):
+        from gap9 import take_screenshot
+        r = take_screenshot("https://example.com", "/tmp/x.png",
+                            which=lambda n: None)
+        self.assertFalse(r["ok"]); self.assertIn("no local", r["error"])
+        self.assertFalse(take_screenshot("file:///etc/passwd", "/tmp/x.png",
+                                         which=lambda n: "/bin/chromium")["ok"])
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "s.png"
+            def runner(cmd, **kw):
+                out.write_bytes(b"PNG")
+                class P: returncode = 0
+                return P()
+            r = take_screenshot("https://example.com", out,
+                                which=lambda n: "/bin/chromium"
+                                if n == "chromium" else None,
+                                runner=runner)
+            self.assertTrue(r["ok"]); self.assertEqual(r["bytes"], 3)
+
+    def test_memory_export_import_merge_no_secrets(self):
+        from gap9 import memory_export, memory_import
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"; state.mkdir()
+            (state / "notes.json").write_text('{"a": 1}')
+            (state / "local.json").write_text('{"token": "SECRET"}')
+            out = Path(td) / "mem.json"
+            r = memory_export(state, out)
+            self.assertEqual(r["files"], ["notes.json"])
+            self.assertNotIn("SECRET", out.read_text())
+            state2 = Path(td) / "s2"; state2.mkdir()
+            (state2 / "notes.json").write_text('{"b": 2}')
+            r2 = memory_import(state2, out)
+            self.assertTrue(r2["ok"])
+            merged = json.loads((state2 / "notes.json").read_text())
+            self.assertEqual(merged, {"a": 1, "b": 2})
+            bad = Path(td) / "bad.json"; bad.write_text('{"format": "x"}')
+            self.assertFalse(memory_import(state2, bad)["ok"])
+
+    def test_multi_bot_and_topic_labels(self):
+        from gap9 import TopicLabels, multi_bot_status
+        cfg = make_cfg()
+        st = multi_bot_status(cfg, env={})
+        self.assertFalse(st["multi_bot_enabled"])
+        self.assertFalse(st["running"])
+        with tempfile.TemporaryDirectory() as td:
+            labels = TopicLabels(td)
+            labels.set_label(-100, 7, "account-a")
+            self.assertEqual(labels.label_for(-100, 7), "account-a")
+            labels.set_label(-100, 7, "")
+            self.assertIsNone(labels.label_for(-100, 7))
+
+    def test_gap9_config_defaults_off(self):
+        cfg = make_cfg()
+        for attr in ("fast_lane_enabled", "fast_lane_external_enabled",
+                     "screen_enabled", "multi_bot_enabled"):
+            self.assertFalse(getattr(cfg, attr), attr)
+        self.assertEqual(cfg.topic_labels, {})
