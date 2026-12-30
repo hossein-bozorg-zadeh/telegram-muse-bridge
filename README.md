@@ -57,6 +57,28 @@ dependencies for the bridge itself.
   - `/channels` — channels the bot has seen
   - `/post <text>` — post to your channel (`/post <chat_id> <text>`
     when there are several)
+- **Inline-button menu** (owner-private only, instant, never wakes the
+  assistant): status, contacts (approve/decline/revoke buttons),
+  channels (post + music-capture toggle + latest captured tracks),
+  quick actions (today's summary / weather / idea / today's plan,
+  queued as synthetic owner requests), reminders, chat-access grants,
+  voice-reply toggle, and queue cancel — screens edit in place.
+  Commands remain as fallback and render the same buttons.
+- **Live activity status**: while a request is queued/working, an
+  ephemeral `sendMessageDraft` preview shows pipeline stages
+  (received → waking → reviewing → working); the final answer is a
+  normal message. `tg.py send-draft` lets the assistant take the
+  draft over (a marker file stops the listener's feed).
+- **Decision buttons**: `worker.py reply --button "Yes=yes"
+  --button "No=no"` (owner-private replies only) — a tap queues an
+  `owner_callback` record with `decision_id` / `decision_value`.
+  A tap only records a decision; it never replaces the assistant's
+  normal approval flow for sensitive actions.
+- **In-Telegram reminders with natural Persian times**: from the menu,
+  e.g. «۱۰ دقیقه دیگه به علی زنگ بزن» or «ساعت ۱۸:۳۰ دارو» (Persian
+  digits normalized). The listener fires them to the chat that set
+  them; list/delete are menu buttons. (Assistant-scheduled reminders
+  via its own runtime still work as before.)
 
 ### Approved contacts
 
@@ -81,6 +103,19 @@ Other people can reach *you* through the bot, never the assistant:
   Arabic, Urdu, Russian, Ukrainian, Turkish, Azerbaijani, Spanish,
   French, German, Italian, Portuguese, Hebrew, Hindi, Chinese,
   Japanese, Korean.
+
+### Chat access grants (direct answers for chosen contacts)
+
+The owner can grant a contact **direct chat access** from the menu
+(🔑 دسترسی گفتگو): that person then talks to the assistant directly
+and gets ordinary answers (`reason=contact_chat`) instead of being
+forwarded. Guardrails: ordinary questions only — never the owner's
+personal information, never sensitive actions, whoever asks; a
+**daily message cap** (default 50, menu cycles 10/50/200/unlimited)
+and an optional **7-day expiry** are enforced by the listener before
+queueing, with a polite notice when either limit hits. Granting also
+approves the contact; revoking chat access returns them to the
+forwarded-contact flow.
 
 ### Groups
 
@@ -175,6 +210,12 @@ and placeholder, plus `get-me`/`get-chat`/`leave-chat` and raw
 - **Durable queue**: each update is fsynced to `state/queue.jsonl`
   *before* the Telegram offset advances, so a crash loses nothing;
   Telegram itself holds unconfirmed updates ~24 h.
+- **Backlog drop on restart** (owner's choice): when the listener
+  starts, it drains Telegram's pending updates without answering and
+  cancels locally pending/claimed records — only messages sent after
+  the restart are answered. This keeps a long outage from producing a
+  flood of stale replies, at the cost of dropping anything queued
+  during a brief restart; the count is logged as backlog dropped.
 - **Dedupe** by `update_id`, surviving restarts and state loss.
 - **Exactly-once claiming**: claim tokens with a 600 s lease and
   stale-claim reclaim; `worker.py reply` sends/edits/answers and marks
@@ -190,6 +231,10 @@ and placeholder, plus `get-me`/`get-chat`/`leave-chat` and raw
   only report a message stuck unclaimed or a failed recovery.
 - An append-only `conversation.md` log records incoming/outgoing
   messages for continuity.
+- **Guardian self-healing**: `start_listener.sh` is an optional,
+  idempotent manual starter a watchdog/hook can call when the
+  heartbeat goes stale (>~90 s). The systemd unit remains the
+  supported deployment; the script never reads or writes the token.
 
 ## Security
 
@@ -233,7 +278,8 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
   `retry-failed`, `cancel`, `handled`, `failed`, `pairing`.
 - `connector/tg.py` — Bot API client + CLI: `get-me`, `send-message`
   (chunking, reply/thread, inline buttons, HTML/MarkdownV2 + plain
-  fallback), `send-photo`, `send-document`, `send-voice`,
+  fallback), `send-draft` (live activity status), `send-buttons`
+  (decision buttons), `send-photo`, `send-document`, `send-voice`,
   `send-chat-action`, `set-reaction`, `get-updates`, `get-chat`,
   `leave-chat`, `get-file`, `download-file`, `forward-message`,
   `edit-message` (incl. inline), `answer-callback-query`, profile /
@@ -289,6 +335,9 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
 | `group_ids` | Allowlisted group chat IDs |
 | `approved_contact_ids` | Pre-approved contact user IDs (runtime approvals live in state) |
 | `music_channel_ids` | Channel IDs whose new audio posts are captured to `state/channel_songs.jsonl` |
+| `chat_contact_ids` | Contacts granted direct chat access (ordinary answers only) |
+| `chat_limits` | Per-contact `{daily_cap, expires_at}` for chat access |
+| `voice_reply` | Menu toggle: owner-private replies also get a voice note (default `false`) |
 | `state_dir` | Queue/state/heartbeat directory (default `./state`) |
 | `poll_timeout` | Long-poll timeout in seconds (default 50) |
 | `claim_lease_seconds` | How long a claim lasts before reclaim (default 600) |
@@ -317,6 +366,13 @@ Voice is on request only, never the default reply mode.
   G2P's `_PRON_FIX` table (diacritics are ignored by the G2P), e.g.
   Amol = `?Amol` — bare final L, no ezafe. Add corrections there as
   you find them.
+- **Piper fallback**: if pocket TTS is not installed, Persian replies
+  fall back to offline Piper (`voice_reply.py`, `fa_IR-amir-medium`
+  model via `$PIPER_MODEL` or `./voice/`, requires the `piper`
+  package) — only when the model is present; nothing is downloaded.
+  The menu's voice toggle (`voice_reply` in config, default off)
+  makes owner-private replies include a voice note without asking
+  each time.
 - **Ordering**: an explicit voice request never looks text-only.
   Persian replies ack first («دارم ویسش رو آماده می‌کنم… 🎙️»), then
   send the voice note, then the full text; if synthesis fails, the
@@ -324,7 +380,7 @@ Voice is on request only, never the default reply mode.
 
 ## Tests
 
-Offline, no network, no token — 123 tests:
+Offline, no network, no token — 136 tests:
 
 ```bash
 python3 -m unittest discover -s tests
@@ -347,6 +403,14 @@ python3 -m unittest discover -s tests
   in.
 - One listener instance per bot token — Telegram allows a single
   long-poll consumer.
+
+## Credits
+
+The inline-button menu, chat-access grants with caps/expiry, quick
+actions, in-Telegram Persian reminders, live draft status, decision
+buttons, backlog drop, guardian starter, Piper voice fallback, and
+music-capture menu toggle were contributed by **Yebe Khe and Luna**
+(their Muse assistant) and adapted here. Thank you! 🐱
 
 ## License
 
