@@ -1280,6 +1280,33 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["voice"]["ok"])
         self.assertTrue(any(c[0] == "sendVoice" for c in client.calls))
+        # Order: ack first, then voice, then full text — a slow Persian
+        # synthesis must never look like a text-only reply.
+        kinds = [c[0] for c in client.calls
+                 if c[0] in ("sendMessage", "sendVoice")]
+        self.assertEqual(kinds, ["sendMessage", "sendVoice", "sendMessage"])
+        self.assertIn("ویس", client.calls[0][2])
+        self.assertIn("سلام مالک", client.calls[-1][2])
+
+    def test_voice_failure_sends_text_with_note(self):
+        client = FakeClient()
+        listener, cfg = self.make_listener(client)
+        rec = normalize_update(update(1, text="ویس بده"))
+        rec["is_owner"] = True; rec["reason"] = "owner_private"
+        self.store.ingest(1, rec)
+        claim = self.store.claim()
+        def boom(argv, inp):
+            raise RuntimeError("tts down")
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            chat_id=OWNER, message_id=10, text="سلام مالک",
+            client=client, voice=True, voice_runner=boom,
+            log_path=Path(self.tmp.name) / "conversation.md")
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["voice"]["ok"])
+        texts = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertIn("سلام مالک", texts)
+        self.assertTrue(any("ویس ساخته نشد" in t for t in texts))
 
     def test_persian_tts_lexicon_chunking_and_routing(self):
         # Amol pronunciation is a G2P phoneme fix (?Amol, bare final L);
