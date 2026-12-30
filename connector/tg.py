@@ -450,6 +450,19 @@ class TelegramClient:
         return bool(self.call("setMySettings", {
             "inline_query_placeholder": placeholder}))
 
+    def delete_message(self, chat_id: int, message_id: int) -> bool:
+        """deleteMessage: delete a message in a chat.
+
+        Telegram only lets a bot delete its own messages (plus, with the
+        right admin rights, others' in groups/channels; incoming messages
+        in private chats too). Errors propagate untouched — 429 stays a
+        hard stop, and a failure must never be reported as deleted.
+        """
+        if chat_id is None or message_id is None:
+            raise ValueError("chat_id and message_id required")
+        return bool(self.call("deleteMessage", {
+            "chat_id": chat_id, "message_id": message_id}))
+
     def forward_message(self, chat_id: int, from_chat_id: int,
                         message_id: int) -> dict:
         """forwardMessage: deliver an existing message intact to a chat."""
@@ -583,6 +596,14 @@ class TelegramClient:
     def get_chat(self, chat_id: int) -> dict:
         return self.call("getChat", {"chat_id": chat_id})
 
+    def get_chat_member(self, chat_id: int, user_id: int) -> dict:
+        """getChatMember: member status + admin rights (e.g.
+        can_delete_messages) for one user in a chat."""
+        if chat_id is None or user_id is None:
+            raise ValueError("chat_id and user_id required")
+        return self.call("getChatMember", {
+            "chat_id": chat_id, "user_id": user_id})
+
     def leave_chat(self, chat_id: int) -> bool:
         return bool(self.call("leaveChat", {"chat_id": chat_id}))
 
@@ -707,6 +728,43 @@ def _read_text_arg(args) -> str:
     return args.text
 
 
+def _record_sent_message(chat_id, result) -> None:
+    """Best-effort: append bot-sent ids to the bridge sent-messages log.
+
+    Lets the owner bulk-delete recent bot messages ("delete your
+    messages") even for direct tg.py sends (reminders, DM copies).
+    State dir: $TG_BRIDGE_STATE, else the bridge state dir next to this
+    connector layout. Only records when that dir already exists, so
+    standalone/test use writes nothing. Never raises.
+    """
+    try:
+        items = result if isinstance(result, list) else [result]
+        ids = [int(i["message_id"]) for i in items
+               if isinstance(i, dict) and i.get("message_id")]
+        if chat_id is None or not ids:
+            return
+        env_dir = os.environ.get("TG_BRIDGE_STATE")
+        candidates = [Path(env_dir)] if env_dir else [
+            Path.home() / "workspace/telegram-bridge/state",
+            Path(__file__).resolve().parent.parent / "state"]
+        state_dir = next((d for d in candidates if d.is_dir()), None)
+        if state_dir is None:
+            return
+        import time as _time
+        path = state_dir / "sent_messages.jsonl"
+        with open(path, "a", encoding="utf-8") as fh:
+            for mid in ids:
+                fh.write(json.dumps({"chat_id": int(chat_id),
+                                     "message_id": mid,
+                                     "ts": _time.time()}) + "\n")
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -793,6 +851,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--from-chat-id", type=int, required=True)
     p.add_argument("--message-id", type=int, required=True)
     p.add_argument("--to-chat-id", type=int, required=True)
+
+    p = sub.add_parser("delete-message",
+                       help="delete a message (bot's own; deleteMessage)")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--message-id", type=int, required=True)
 
     p = sub.add_parser("set-name", help="set bot name (--name or stdin)")
     p.add_argument("--name")
@@ -923,6 +986,8 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "forward-message":
             result = client.forward_message(
                 args.to_chat_id, args.from_chat_id, args.message_id)
+        elif args.command == "delete-message":
+            result = client.delete_message(args.chat_id, args.message_id)
         elif args.command == "set-name":
             result = client.set_my_name(args.name or sys.stdin.read())
         elif args.command == "get-name":
@@ -959,6 +1024,11 @@ def main(argv: list[str] | None = None) -> int:
     except (TelegramError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
+    if args.command in ("send-message", "send-buttons", "send-document",
+                        "send-photo", "send-voice"):
+        _record_sent_message(args.chat_id, result)
+    elif args.command == "forward-message":
+        _record_sent_message(args.to_chat_id, result)
     print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
     return 0
 
