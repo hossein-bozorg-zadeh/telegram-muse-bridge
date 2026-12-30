@@ -3499,3 +3499,205 @@ class Gap9Tests(unittest.TestCase):
                      "screen_enabled", "multi_bot_enabled"):
             self.assertFalse(getattr(cfg, attr), attr)
         self.assertEqual(cfg.topic_labels, {})
+
+class LinkAnalysisTests(TempStoreMixin, unittest.TestCase):
+    def make_listener(self, client, cfg=None):
+        return Listener(client, self.store, lambda: cfg or make_cfg())
+
+    def test_extract_and_classify_blocked(self):
+        from link_analysis import classify_url, extract_urls
+        urls = extract_urls("ببین https://example.com/a?x=1. و www.test.ir/b")
+        self.assertEqual(urls, ["https://example.com/a?x=1",
+                                "https://www.test.ir/b"])
+        self.assertTrue(classify_url("http://127.0.0.1/admin")["blocked"])
+        self.assertTrue(classify_url("http://192.168.1.1/")["blocked"])
+        self.assertTrue(classify_url("https://user:pw@example.com/")["blocked"])
+        self.assertTrue(classify_url("file:///etc/passwd")["blocked"])
+        self.assertFalse(classify_url("https://example.com/")["blocked"])
+
+    def test_owner_private_url_queued_with_link_analysis(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        listener.process_updates([update(
+            1, text="اینو ببین https://example.com/post")])
+        rec = self.store.get_record(1)
+        self.assertEqual(rec["kind"], "link_analysis")
+        self.assertEqual(rec["urls"], ["https://example.com/post"])
+        self.assertEqual(rec["link_analysis"]["summary_language"], "fa")
+        self.assertEqual(rec["reason"], "owner_private")
+
+    def test_group_and_contact_urls_not_link_analysis(self):
+        client = FakeClient()
+        cfg = make_cfg(approved_contact_ids=[STRANGER])
+        listener = self.make_listener(client, cfg)
+        listener.process_updates([
+            update(2, chat_id=GROUP, chat_type="supergroup",
+                   text="Pishi https://example.com/x"),
+            update(3, chat_id=STRANGER, from_id=STRANGER,
+                   text="https://example.com/y")])
+        self.assertNotEqual((self.store.get_record(2) or {}).get("kind"),
+                            "link_analysis")
+        self.assertNotEqual((self.store.get_record(3) or {}).get("kind"),
+                            "link_analysis")
+
+    def test_link_button_queues_action_and_close_denies_stranger(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        cfg = make_cfg()
+        listener.process_updates([update(
+            1, text="https://example.com/post")])
+        cb = {"update_id": 2, "callback_query": {
+            "id": "cb1", "data": "pishi:link:download:1",
+            "from": {"id": OWNER, "first_name": "O"},
+            "message": {"message_id": 99,
+                        "chat": {"id": OWNER, "type": "private"}}}}
+        listener.process_updates([cb])
+        rec = self.store.get_record(2)
+        self.assertEqual(rec["kind"], "link_action")
+        self.assertEqual(rec["link_action"], "download")
+        self.assertEqual(rec["urls"], ["https://example.com/post"])
+        # Stranger tap: denied, nothing queued.
+        cb2 = {"update_id": 3, "callback_query": {
+            "id": "cb2", "data": "pishi:link:save:1",
+            "from": {"id": STRANGER, "first_name": "S"},
+            "message": {"message_id": 99,
+                        "chat": {"id": STRANGER, "type": "private"}}}}
+        listener.process_updates([cb2])
+        self.assertIsNone(self.store.get_record(3))
+        # Close: keyboard removed, nothing queued.
+        cb3 = {"update_id": 4, "callback_query": {
+            "id": "cb3", "data": "pishi:link:close:1",
+            "from": {"id": OWNER, "first_name": "O"},
+            "message": {"message_id": 99,
+                        "chat": {"id": OWNER, "type": "private"}}}}
+        listener.process_updates([cb3])
+        self.assertIsNone(self.store.get_record(4))
+        self.assertIn(("editMessageReplyMarkup", OWNER, 99, []),
+                      client.calls)
+
+    def test_reply_attaches_link_buttons_and_quick_link(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        cfg = make_cfg()
+        listener.process_updates([update(
+            1, text="خلاصه کن https://example.com/post")])
+        claim = self.store.claim(1)
+        result = worker.do_reply(
+            self.store, cfg, update_id=1, token=claim["claim_token"],
+            chat_id=OWNER, text="خلاصهٔ لینک 🐱", client=client)
+        self.assertTrue(result["ok"])
+        sent = [c for c in client.calls if c[0] == "sendMessage"][-1]
+        datas = [b["callback_data"] for row in sent[6] for b in row]
+        self.assertEqual(datas, ["pishi:link:download:1",
+                                 "pishi:link:fulltext:1",
+                                 "pishi:link:translate:1",
+                                 "pishi:link:save:1",
+                                 "pishi:link:close:1"])
+        self.assertIn("link", Listener.QUICK_PROMPTS)
+        screen, buttons = listener._menu_screen("quick", cfg)
+        flat = [b["callback_data"] for row in buttons for b in row]
+        self.assertIn("pishi:quick:link", flat)
+
+    def test_link_command_and_config_off(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        listener.process_updates([update(
+            1, text="/link https://example.com/a")])
+        self.assertEqual(self.store.get_record(1)["kind"], "link_analysis")
+        listener2 = self.make_listener(
+            client, make_cfg(link_analysis=False))
+        listener2.process_updates([update(
+            2, text="https://example.com/b")])
+        self.assertNotEqual(self.store.get_record(2).get("kind"),
+                            "link_analysis")
+
+class ScaffoldTests(TempStoreMixin, unittest.TestCase):
+    def test_multi_platform_status_and_normalize(self):
+        from multi_platform import (PlatformAdapter,
+                                    normalize_platform_payload,
+                                    platform_status)
+        cfg = make_cfg()
+        st = platform_status(cfg, env={})
+        for name in ("discord", "whatsapp", "slack"):
+            self.assertFalse(st["platforms"][name]["enabled"])
+            self.assertFalse(st["platforms"][name]["ready"])
+        rec = normalize_platform_payload("discord", {
+            "id": "9", "channel_id": "c1", "content": "hi",
+            "author": {"id": "u1", "username": "Ann"}}, cfg)
+        self.assertEqual(rec["kind"], "platform_message")
+        self.assertEqual(rec["reason"], "platform_discord")
+        self.assertFalse(rec["is_owner"])
+        self.assertIsNone(normalize_platform_payload("discord", {
+            "author": {"bot": True}, "content": "x"}, cfg))
+        rec = normalize_platform_payload("slack", {"event": {
+            "ts": "1.2", "channel": "C", "user": "U", "text": "yo"}}, cfg)
+        self.assertEqual(rec["text"], "yo")
+        rec = normalize_platform_payload("whatsapp", {"entry": [{
+            "changes": [{"value": {
+                "messages": [{"id": "w1", "from": "98",
+                              "text": {"body": "salam"}}],
+                "contacts": [{"profile": {"name": "H"}}]}}]}]}, cfg)
+        self.assertEqual(rec["from_name"], "H")
+        # Send refuses disabled, then tokenless, never sends.
+        self.assertFalse(PlatformAdapter("discord", cfg, env={})
+                         .send_message("c", "hi")["ok"])
+        cfg2 = make_cfg(discord_enabled=True)
+        self.assertIn("missing", PlatformAdapter("discord", cfg2, env={})
+                      .send_message("c", "hi")["error"])
+
+    def test_second_bot_status_config_and_transport(self):
+        from second_bot import (build_second_config, env_token_transport,
+                                second_bot_status)
+        cfg = make_cfg(second_bot_username="second_bot")
+        st = second_bot_status(cfg, env={})
+        self.assertFalse(st["ready"])
+        self.assertTrue(st["second_state_dir"].endswith("state-second"))
+        cfg2 = build_second_config(cfg)
+        self.assertEqual(cfg2.bot_username, "second_bot")
+        self.assertTrue(str(cfg2.state_dir).endswith("state-second"))
+        with self.assertRaises(RuntimeError):
+            env_token_transport(env={})("getMe", {}, None)
+        seen = {}
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b'{"ok": true, "result": {"id": 7}}'
+        def opener(req, timeout=None):
+            seen["url"] = req.full_url; return Resp()
+        out = env_token_transport(
+            env={"TG_SECOND_BOT_TOKEN": "T"}, opener=opener)(
+            "getMe", {}, None)
+        self.assertEqual(out, {"id": 7})
+        self.assertIn("/botT/getMe", seen["url"])
+
+    def test_miniapp_readonly_default_and_decide_queue(self):
+        from miniapp import menu_button_payload, miniapp_status
+        cfg = make_cfg()
+        self.assertFalse(miniapp_status(cfg, env={})["hosted"])
+        self.assertFalse(menu_button_payload(cfg, env={})["ok"])
+        cfg2 = make_cfg(miniapp_enabled=True,
+                        miniapp_url="https://example.com/app")
+        self.assertTrue(menu_button_payload(cfg2, env={})["ok"])
+        client = FakeClient()
+        listener = Listener(client, self.store, lambda: cfg)
+        upd = update(1, text="", web_app_data={"data": json.dumps({
+            "action": "miniapp_decide", "id": "a1",
+            "decision": "approve"})})
+        listener.process_updates([upd])
+        self.assertIsNone(self.store.get_record(1))  # read-only default
+        cfg3 = make_cfg(miniapp_decide_enabled=True)
+        listener3 = Listener(client, self.store, lambda: cfg3)
+        upd2 = update(2, text="", web_app_data={"data": json.dumps({
+            "action": "miniapp_decide", "id": "a1",
+            "decision": "approve"})})
+        listener3.process_updates([upd2])
+        rec = self.store.get_record(2)
+        self.assertEqual(rec["kind"], "miniapp_decision")
+        self.assertIn("still requires normal", rec["text"])
+
+    def test_scaffold_config_defaults_off(self):
+        cfg = make_cfg()
+        for attr in ("discord_enabled", "whatsapp_enabled",
+                     "slack_enabled", "second_bot_enabled",
+                     "miniapp_enabled", "miniapp_decide_enabled"):
+            self.assertFalse(getattr(cfg, attr), attr)
