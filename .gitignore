@@ -10,3 +10,6 @@ __pycache__/
 *.pyc
 .venv*/
 .env
+# MTProto session = full personal-account access, never commit
+*.session
+*.session-journal
