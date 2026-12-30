@@ -1414,6 +1414,89 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
             self.assertTrue(ogg.is_file())
             self.assertEqual(meta["engine"], "pocket")
 
+    def test_piper_voice_primary_local_without_cloud(self):
+        # Piper is local: primary when selected, even for
+        # group/contact/guest voice (allow_cloud=False).
+        calls = []
+        def runner(argv, inp):
+            calls.append(argv)
+            return _fake_voice_runner(argv, inp)
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {}
+            ogg = worker.generate_voice_file(
+                "سلام حسین، هوای آمل خوب است", runner=runner,
+                out_dir=Path(tmp), engine_fa="piper",
+                allow_cloud=False, meta=meta)
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(meta["engine"], "piper")
+            self.assertNotIn("fallback_from", meta)
+        piper = [c for c in calls if "piper_tts" in c]
+        self.assertEqual(len(piper), 1)
+        self.assertEqual(piper[0][1:3], ["-m", "piper_tts"])
+        self.assertTrue(piper[0][piper[0].index("-m", 2) + 1]
+                        .endswith(".onnx"))
+        self.assertIn("آمل", piper[0][-1])
+        self.assertFalse(any("tts_onnx" in a or "gemini_tts" in a
+                             for c in calls for a in c))
+        self.assertTrue(any(c[0] == "ffmpeg" for c in calls))
+
+    def test_piper_failure_falls_back_to_pocket_with_note(self):
+        def runner(argv, inp):
+            if "piper_tts" in argv:
+                raise RuntimeError("piper down")
+            return _fake_voice_runner(argv, inp)
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {}
+            ogg = worker.generate_voice_file(
+                "سلام حسین", runner=runner, out_dir=Path(tmp),
+                engine_fa="piper", allow_cloud=False, meta=meta)
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(meta["engine"], "pocket")
+            self.assertIn("piper", meta["fallback_from"])
+
+    def test_gemini_and_pocket_failure_fall_back_to_piper(self):
+        def runner(argv, inp):
+            if any("gemini_tts" in a or "tts_onnx" in a for a in argv):
+                raise RuntimeError("down")
+            return _fake_voice_runner(argv, inp)
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {}
+            ogg = worker.generate_voice_file(
+                "سلام حسین", runner=runner, out_dir=Path(tmp),
+                engine_fa="gemini", allow_cloud=True, meta=meta)
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(meta["engine"], "piper")
+            self.assertIn("gemini", meta["fallback_from"])
+            self.assertIn("pocket", meta["fallback_from"])
+
+    def test_pocket_failure_falls_back_to_piper(self):
+        def runner(argv, inp):
+            if any("tts_onnx" in a for a in argv):
+                raise RuntimeError("pocket down")
+            return _fake_voice_runner(argv, inp)
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {}
+            ogg = worker.generate_voice_file(
+                "سلام حسین", runner=runner, out_dir=Path(tmp),
+                engine_fa="pocket", allow_cloud=False, meta=meta)
+            self.assertTrue(ogg.is_file())
+            self.assertEqual(meta["engine"], "piper")
+            self.assertIn("pocket", meta["fallback_from"])
+
+    def test_voice_engine_config_validation(self):
+        self.assertEqual(Config({}).voice_engine_fa, "pocket")
+        self.assertEqual(
+            Config({"voice_engine_fa": "piper"}).voice_engine_fa, "piper")
+        self.assertEqual(
+            Config({"voice_engine_fa": "bogus"}).voice_engine_fa, "pocket")
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Config({"owner_ids": [OWNER]},
+                         path=Path(tmp) / "local.json")
+            self.assertEqual(cfg.set_voice_engine_fa("Piper"), "piper")
+            self.assertEqual(Config.load(cfg.path).voice_engine_fa, "piper")
+            with self.assertRaises(ValueError):
+                cfg.set_voice_engine_fa("espeak")
+
     def test_post_single_channel_and_channels_command(self):
         client = FakeClient()
         listener, cfg = self.make_listener(client)
@@ -1593,6 +1676,9 @@ def _fake_voice_runner(argv, inp):
     import subprocess as _sp
     if any("gemini_tts" in a for a in argv):
         Path(argv[argv.index("--out") + 1]).write_bytes(b"ogg")
+    elif "piper_tts" in argv:
+        # piper: python -m piper_tts -m model.onnx -f out.wav -- text
+        Path(argv[argv.index("-f") + 1]).write_bytes(b"wav")
     elif any("tts_onnx" in a for a in argv):  # pocket Persian TTS -> wav
         Path(argv[4]).write_bytes(b"wav")
     elif "tts" in argv[0]:
@@ -2210,9 +2296,27 @@ class TestLunaAdditions(TempStoreMixin, unittest.TestCase):
             callback_update(1, data="pishi:ui:voice_engine_toggle")])
         self.assertEqual(cfg.voice_engine_fa, "gemini")
         self.assertEqual(Config.load(cfg.path).voice_engine_fa, "gemini")
+        # Cycle: pocket -> Gemini Kore -> Piper آفلاین سریع ->
+        # pocket آفلاین -> Gemini Kore ...
         listener.process_updates([
             callback_update(2, data="pishi:ui:voice_engine_toggle")])
+        self.assertEqual(cfg.voice_engine_fa, "piper")
+        self.assertEqual(Config.load(cfg.path).voice_engine_fa, "piper")
+        _, rows = listener._menu_screen("quick", cfg)
+        labels = [b["text"] for row in rows for b in row]
+        self.assertTrue(any("Piper آفلاین سریع" in t for t in labels))
+        listener.process_updates([
+            callback_update(3, data="pishi:ui:voice_engine_toggle")])
         self.assertEqual(cfg.voice_engine_fa, "pocket")
+        _, rows = listener._menu_screen("quick", cfg)
+        labels = [b["text"] for row in rows for b in row]
+        self.assertTrue(any("pocket آفلاین" in t for t in labels))
+        listener.process_updates([
+            callback_update(4, data="pishi:ui:voice_engine_toggle")])
+        self.assertEqual(cfg.voice_engine_fa, "gemini")
+        _, rows = listener._menu_screen("quick", cfg)
+        labels = [b["text"] for row in rows for b in row]
+        self.assertTrue(any("Gemini Kore" in t for t in labels))
 
     def test_status_keeper_sends_draft_until_handled(self):
         client = FakeClient()
