@@ -77,6 +77,19 @@ def main() -> int:
         ogg = synthesize_persian(text, Path(td) / "v.ogg")
         result = tg.TelegramClient().send_voice(
             args.chat_id, str(ogg), reply_to_message_id=args.reply_to)
+        # Track for "delete your messages" (best-effort, never fails).
+        try:
+            import json as _json, time as _time
+            state = BASE / "state"
+            if state.is_dir() and result.get("message_id"):
+                with open(state / "sent_messages.jsonl", "a",
+                          encoding="utf-8") as fh:
+                    fh.write(_json.dumps(
+                        {"chat_id": int(args.chat_id),
+                         "message_id": int(result["message_id"]),
+                         "ts": _time.time()}) + "\n")
+        except Exception:
+            pass
         print({"ok": True, "message_id": result.get("message_id")})
     return 0
 

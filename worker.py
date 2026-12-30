@@ -65,7 +65,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from bridge_lib import (  # noqa: E402
-    Config, QueueStore, TrackedClient, approve_contact,
+    Config, QueueStore, TrackedClient, approve_contact, delete_sweep,
     decline_contact, forward_record_to_owner, revoke_contact)
 
 DEFAULT_CONVERSATION_LOG = Path(__file__).resolve().parent / "conversation.md"
@@ -789,6 +789,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--chat-id", type=int, required=True)
     p.add_argument("--count", type=int, default=10)
 
+    p = sub.add_parser("delete-sweep",
+                       help="delete ALL the bot's messages in a chat, "
+                            "incl. pre-tracking ones (owner-requested "
+                            "only; group sweep refuses if the bot has "
+                            "delete-admin rights or is not a member)")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--cap", type=int, default=500)
+
     p = sub.add_parser("allow-group",
                        help="allowlist a group after owner confirmation")
     p.add_argument("--chat-id", type=int, required=True)
@@ -930,7 +938,7 @@ def main(argv: list[str] | None = None) -> int:
     elif args.command == "delete-recent":
         client = TrackedClient(_load_tg_client(), store)
         ids = store.recent_sent_messages(
-            args.chat_id, max(1, min(50, args.count)))
+            args.chat_id, max(1, min(5000, args.count)))
         deleted, failures = [], []
         for mid in ids:
             try:
@@ -943,6 +951,23 @@ def main(argv: list[str] | None = None) -> int:
         result = {"ok": not failures, "chat_id": args.chat_id,
                   "deleted": deleted, "deleted_count": len(deleted),
                   "failures": failures}
+    elif args.command == "delete-sweep":
+        # Owner-requested only (agent runs this on the owner's word).
+        # Chat must be an owner private chat or an allowlisted group;
+        # bridge_lib.delete_sweep enforces the member/admin safety.
+        if args.chat_id in cfg.owner_ids:
+            is_group = False
+        elif args.chat_id in cfg.group_ids:
+            is_group = True
+        else:
+            result = {"ok": False, "chat_id": args.chat_id,
+                      "refused": "chat_not_allowlisted"}
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        client = TrackedClient(_load_tg_client(), store)
+        result = delete_sweep(store, cfg, client, args.chat_id,
+                              is_group=is_group,
+                              cap=max(1, min(500, args.cap)))
     elif args.command == "allow-group":
         result = cfg.allow_group(args.chat_id, args.title)
     elif args.command == "handled":

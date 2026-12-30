@@ -1448,7 +1448,10 @@ class QueueStore:
             pass
 
     # -- sent-message tracking (for delete-own-messages) -----------------
-    SENT_MESSAGES_CAP = 1000
+    # Keep at least this many tracked ids PER CHAT, so "delete your
+    # messages" can remove everything the bot sent in a chat from
+    # tracking-deploy onward. Pruning keeps the newest per chat.
+    SENT_MESSAGES_CAP = 5000
 
     def record_sent_messages(self, chat_id, message_ids) -> None:
         """Append bot-sent message ids (chat_id + message_id + ts).
@@ -1473,11 +1476,23 @@ class QueueStore:
                     os.chmod(self.sent_messages_path, 0o600)
                 except OSError:
                     pass
-                if self.sent_messages_path.stat().st_size > 512 * 1024:
+                if self.sent_messages_path.stat().st_size > 4 * 1024 * 1024:
                     lines = self.sent_messages_path.read_text(
                         encoding="utf-8").splitlines()
+                    per_chat: dict = {}
+                    kept_reversed = []
+                    for line in reversed(lines):
+                        try:
+                            cid = json.loads(line).get("chat_id")
+                        except ValueError:
+                            continue
+                        if per_chat.get(cid, 0) >= self.SENT_MESSAGES_CAP:
+                            continue
+                        per_chat[cid] = per_chat.get(cid, 0) + 1
+                        kept_reversed.append(line)
+                    kept = list(reversed(kept_reversed))
                     self.sent_messages_path.write_text(
-                        "\n".join(lines[-self.SENT_MESSAGES_CAP:]) + "\n",
+                        "\n".join(kept) + ("\n" if kept else ""),
                         encoding="utf-8")
         except Exception:
             pass
@@ -1506,6 +1521,25 @@ class QueueStore:
             if len(out) >= max(1, int(limit)):
                 break
         return out
+
+    def known_message_ids(self, chat_id) -> dict:
+        """Message ids known for one chat, from the durable queue.
+
+        ``incoming``: ids of messages seen in this chat (bot replies sit
+        near them). ``replied_to``: ids people replied to (often the
+        bot's own). Used by the delete-all sweep, since the Bot API has
+        no history listing and tracking only starts at deploy.
+        """
+        incoming, replied_to = set(), set()
+        for record in self._read_queue():
+            if record.get("chat_id") != chat_id:
+                continue
+            if record.get("message_id") is not None:
+                incoming.add(int(record["message_id"]))
+            if record.get("reply_to_message_id") is not None:
+                replied_to.add(int(record["reply_to_message_id"]))
+        return {"incoming": sorted(incoming),
+                "replied_to": sorted(replied_to)}
 
     def forget_sent_messages(self, chat_id, message_ids) -> None:
         """Drop ids from tracking after a confirmed delete. Best-effort."""
@@ -2035,6 +2069,97 @@ def hook_decision(*, pending_ids, stale_claimed_ids, reasons: dict,
                         "stale_claimed": len(stale),
                         "heartbeat_age_seconds": heartbeat_age},
             "meta_updates": {}}
+
+
+
+# -- delete-all sweep (pre-tracking bot messages) -------------------------
+
+SWEEP_CAP = 500
+SWEEP_WINDOW = (-2, 30)  # ids around each known incoming message
+
+
+def sweep_candidates(store: QueueStore, chat_id, *, cap: int = SWEEP_CAP,
+                     exclude=()) -> list[int]:
+    """Candidate ids for a delete-all sweep in one chat.
+
+    Windows around every known incoming message id (bot replies land
+    just after the message they answer), plus replied-to ids and all
+    tracked bot-sent ids. Deduped, sorted, capped (newest kept when
+    over cap, as the oldest are likeliest past Telegram's delete
+    window anyway).
+    """
+    known = store.known_message_ids(chat_id)
+    lo, hi = SWEEP_WINDOW
+    candidates = set()
+    for mid in known["incoming"]:
+        candidates.update(range(mid + lo, mid + hi + 1))
+    candidates.update(known["replied_to"])
+    candidates.update(store.recent_sent_messages(chat_id, 100000))
+    candidates.difference_update(int(m) for m in exclude if m is not None)
+    candidates = {m for m in candidates if m > 0}
+    ordered = sorted(candidates)
+    cap = max(1, int(cap))
+    return ordered[-cap:] if len(ordered) > cap else ordered
+
+
+def delete_sweep(store: QueueStore, cfg: Config, client, chat_id, *,
+                 is_group: bool, cap: int = SWEEP_CAP, exclude=()) -> dict:
+    """Delete ALL the bot's messages in a chat, incl. pre-tracking ones.
+
+    The Bot API cannot list history, so a group sweep tries deleteMessage
+    on candidate ids around known incoming messages. That is only safe
+    when the bot is a plain member/restricted WITHOUT the
+    can_delete_messages admin right: then Telegram only lets it delete
+    its OWN messages and every other attempt fails harmlessly. With
+    delete-admin rights the sweep is REFUSED (it would delete other
+    people's messages) and tracked-only deletion is the offer. A bot
+    that is not in the group cannot delete anything there either.
+    Private chats sweep tracked ids only (windows there could hit the
+    owner's own incoming messages, which a bot may delete in private).
+    429 stops immediately; counts are honest.
+    """
+    result = {"ok": False, "chat_id": chat_id, "deleted": 0, "failed": 0,
+              "attempted": 0, "candidates": 0, "refused": None}
+    if is_group:
+        if not cfg.bot_id:
+            result["refused"] = "bot_id_unknown"
+            return result
+        try:
+            member = client.get_chat_member(chat_id, cfg.bot_id) or {}
+        except Exception as exc:
+            if getattr(exc, "retry_after", None) is not None:
+                result["refused"] = "rate_limited"
+                result["retry_after"] = exc.retry_after
+            else:
+                result["refused"] = "not_member"
+                result["error"] = str(exc)
+            return result
+        status = member.get("status")
+        result["member_status"] = status
+        if status in ("left", "kicked") or status is None:
+            result["refused"] = "not_member"
+            return result
+        if status == "creator" or member.get("can_delete_messages"):
+            result["refused"] = "delete_admin_right"
+            return result
+        ids = sweep_candidates(store, chat_id, cap=cap, exclude=exclude)
+    else:
+        ids = [m for m in store.recent_sent_messages(chat_id, cap)
+               if m not in {int(x) for x in exclude if x is not None}]
+    result["candidates"] = len(ids)
+    for mid in ids:
+        result["attempted"] += 1
+        try:
+            client.delete_message(chat_id, mid)
+            result["deleted"] += 1
+        except Exception as exc:
+            if getattr(exc, "retry_after", None) is not None:
+                result["refused"] = "rate_limited"
+                result["retry_after"] = exc.retry_after
+                break
+            result["failed"] += 1
+    result["ok"] = result["refused"] is None
+    return result
 
 
 class TrackedClient:

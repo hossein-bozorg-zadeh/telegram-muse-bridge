@@ -59,13 +59,22 @@ dependencies for the bridge itself.
     when there are several)
   - `/delete` — reply to one of the bot's messages to delete it (also
     `delete` / `حذف` / `پاک کن`, or `/delete <message_id>`); bulk
-    "delete your messages" (recent 10; "last message" = 1, "last N",
-    "all" = 50; «پیام‌هات رو پاک کن») deletes tracked bot-sent messages
-    in that chat (`state/sent_messages.jsonl`, recorded by the
-    listener/worker TrackedClient and the tg.py CLI; tracking starts at
-    deploy). Owner-only, private/allowlisted group, honest
-    deleted/failed count, 429 hard stop. Agent side:
-    `worker.py delete-message|delete-recent`, `tg.py delete-message`.
+    "delete your messages" / "delete all your messages" /
+    «پیام‌هات رو پاک کن» delete ALL tracked bot-sent messages in that
+    chat, no count cap ("last message" = 1, "last N" = N). Every send
+    path is tracked in `state/sent_messages.jsonl` (listener/worker
+    TrackedClient incl. voice, menu, channel posts, contact forwards;
+    tg.py CLI incl. reminders; voice_reply; >=5000 ids kept per chat;
+    tracking starts at deploy, so older messages aren't covered).
+    Owner-only, private/allowlisted group, honest deleted/failed
+    count, 429 hard stop. Agent side: `worker.py
+    delete-message|delete-recent|delete-sweep`, `tg.py delete-message`.
+    `delete-sweep` is the explicit pre-tracking group route: it tries
+    candidate ids around known incoming messages ONLY when
+    getChatMember shows the bot is a plain member/restricted without
+    the can_delete_messages admin right (then only its own messages
+    can actually be deleted); with delete-admin rights, or when not a
+    member, it refuses.
 - **Inline-button menu** (owner-private only, instant, never wakes the
   assistant): status, contacts (approve/decline/revoke buttons),
   channels (post + music-capture toggle + latest captured tracks),
@@ -294,7 +303,8 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
 - `worker.py` — the assistant's queue CLI: `claim`, `reply`
   (text/HTML/voice), `forward`, `approve-contact`, `decline-contact`,
   `revoke-contact`, `list-contacts`, `list-channel-songs`,
-  `allow-group`, `delete-message`, `delete-recent`, `status`,
+  `allow-group`, `delete-message`, `delete-recent`, `delete-sweep`,
+  `status`,
   `heartbeat`, `list-pending`,
   `retry-failed`, `cancel`, `handled`, `failed`, `pairing`.
 - `connector/tg.py` — Bot API client + CLI: `get-me`, `send-message`

@@ -58,7 +58,7 @@ HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message 
              "(several channels: /post <chat_id> <text>)\n"
              "/delete — reply to one of my messages to delete it "
              "(or /delete <message_id>; also: delete / حذف / پاک کن; "
-             "\"delete your messages\" deletes my recent ones)\n"
+             "\"delete your messages\" deletes all of mine here)\n"
              "↩️ Reply to a forwarded contact message to answer them")
 
 
@@ -92,22 +92,25 @@ DELETE_WORDS = {"delete", "حذف", "پاک کن", "پاکش کن"}
 
 
 def parse_delete_command(text: str, bot_username: str = ""):
-    """Parse a delete form -> (message_id, persian, bulk_count) or None.
+    """Parse a delete form -> (message_id, persian, bulk_count, sweep).
 
     Forms: reply to a bot message with "/delete", "delete", "حذف" or
     "پاک کن"; "/delete <message_id>"; or bulk without choosing a message:
     "delete your messages" (recent 10), "delete your last message" (1),
-    "delete your last 5 messages", "delete all your messages" (50),
-    «پیام‌هات رو پاک کن», «آخرین پیامت رو حذف کن», «۵ پیام آخرت رو پاک کن».
-    Exactly one of message_id / bulk_count is set, or both None (reply
-    form). Anything longer/different is ordinary chat.
+    "delete your last 5 messages", «پیام‌هات رو پاک کن»,
+    «آخرین پیامت رو حذف کن», «۵ پیام آخرت رو پاک کن». "delete your
+    messages", "delete all your messages" and «همه پیام‌هات رو پاک کن»
+    set sweep=True: delete ALL tracked bot messages in the chat (every
+    send path is tracked; no 50 cap). Exactly one of
+    message_id / bulk_count / sweep is set, or all unset (reply form).
+    Anything longer/different is ordinary chat.
     """
     stripped = " ".join((text or "").strip().split())
     if not stripped:
         return None
     lowered = stripped.lower().rstrip("!.。")
     if lowered in DELETE_WORDS:
-        return None, lowered != "delete", None
+        return None, lowered != "delete", None, False
     parts = stripped.split()
     token = parts[0].lower()
     if "@" in token:
@@ -116,9 +119,9 @@ def parse_delete_command(text: str, bot_username: str = ""):
             return None
     if token == "/delete":
         if len(parts) == 1:
-            return None, False, None
+            return None, False, None, False
         if len(parts) == 2 and parts[1].isdigit():
-            return int(parts[1]), False, None
+            return int(parts[1]), False, None, False
         return None
     # Bulk English: delete [all] your [last|recent] [N] message(s)
     m = re.fullmatch(
@@ -126,12 +129,12 @@ def parse_delete_command(text: str, bot_username: str = ""):
         r"(?:(last|recent) )?(\d+ )?(messages?)(?: please)?", lowered)
     if m:
         if m.group(1):
-            return None, False, 50
+            return None, False, None, True
         if m.group(3):
-            return None, False, max(1, min(50, int(m.group(3))))
+            return None, False, max(1, min(5000, int(m.group(3)))), False
         if m.group(2) == "last" and m.group(4) == "message":
-            return None, False, 1
-        return None, False, 10
+            return None, False, 1, False
+        return None, False, None, True
     # Bulk Persian (normalise ZWNJ/Arabic letters/Persian digits)
     fa = (lowered.replace("\u200c", " ").replace("ي", "ی")
           .replace("ك", "ک"))
@@ -143,12 +146,12 @@ def parse_delete_command(text: str, bot_username: str = ""):
             and len(fa.split()) <= 9):
         digits = re.search(r"\d+", fa)
         if "همه" in fa:
-            return None, True, 50
+            return None, True, None, True
         if digits:
-            return None, True, max(1, min(50, int(digits.group())))
+            return None, True, max(1, min(5000, int(digits.group()))), False
         if "آخرین پیامت" in fa or "آخرین پیام هات" in fa:
-            return None, True, 1
-        return None, True, 10
+            return None, True, 1, False
+        return None, True, None, True
     return None
 
 class TypingKeeper:
@@ -1053,7 +1056,7 @@ class Listener:
         deleted too when possible. Non-owners, non-allowlisted groups,
         and group mistakes are silent; private mistakes get a short note.
         """
-        message_id, persian, bulk_count = delete_form
+        message_id, persian, bulk_count, sweep = delete_form
         chat_id = record.get("chat_id")
         chat_type = record.get("chat_type")
         private = chat_type == "private"
@@ -1070,6 +1073,9 @@ class Listener:
                     reply_to_message_id=record.get("message_id"))
 
         try:
+            if sweep:
+                self._delete_all_tracked(persian, record)
+                return
             if bulk_count is not None:
                 self._bulk_delete(bulk_count, persian, record)
                 return
@@ -1113,6 +1119,53 @@ class Listener:
                         exc.retry_after)
         except Exception as exc:
             log.warning("delete command failed: %s", exc)
+
+    def _delete_all_tracked(self, persian: bool, record: dict) -> None:
+        """'Delete (all) your messages': every tracked bot message here.
+
+        Every send path records its ids (listener/worker TrackedClient,
+        tg.py CLI, voice_reply), kept >=5000 per chat, so this removes
+        everything the bot sent in this chat since tracking began — no
+        count cap. Honest deleted/failed count; 429 stops and reports
+        partial progress. (Pre-tracking history is not reachable this
+        way; worker.py delete-sweep is the explicit, safety-checked
+        route for that.)
+        """
+        chat_id = record.get("chat_id")
+        ids = [m for m in self.store.recent_sent_messages(chat_id, 5000)
+               if m != record.get("message_id")]
+        deleted = failed = 0
+        rate_limited = False
+        for mid in ids:
+            try:
+                self.client.delete_message(chat_id, mid)
+                deleted += 1
+            except tg.RateLimitError:
+                rate_limited = True
+                break
+            except Exception as exc:
+                failed += 1
+                log.warning("delete-all deleteMessage failed chat=%s "
+                            "msg=%s: %s", chat_id, mid, exc)
+        try:
+            self.client.delete_message(chat_id, record.get("message_id"))
+        except Exception:
+            pass
+        if persian:
+            text = f"همه پیام‌هام رو اینجا حذف کردم: {deleted} تا 🗑️"
+            if failed:
+                text += f" ({failed} تا نشد)"
+            if rate_limited:
+                text += " — تلگرام محدودم کرد، بقیه موند"
+        else:
+            text = f"Deleted all my messages here: {deleted} 🗑️"
+            if failed:
+                text += f" ({failed} couldn't be deleted)"
+            if rate_limited:
+                text += " — Telegram rate-limited me, the rest remain"
+        self.client.send_message(
+            chat_id, text,
+            message_thread_id=record.get("message_thread_id"))
 
     def _bulk_delete(self, count: int, persian: bool,
                      record: dict) -> None:
