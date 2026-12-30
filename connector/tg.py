@@ -333,7 +333,8 @@ class TelegramClient:
         payload = {"offset": offset, "timeout": timeout, "limit": limit,
                    "allowed_updates": allowed_updates or [
                         "message", "callback_query", "channel_post",
-                        "inline_query", "chosen_inline_result", "guest_message"]}
+                        "inline_query", "chosen_inline_result",
+                        "guest_message"]}
         # Client timeout must exceed the server long-poll timeout.
         return self.call("getUpdates", payload, timeout=timeout + 25) or []
 
@@ -462,6 +463,22 @@ class TelegramClient:
                               text: str | None = None) -> bool:
         return bool(self.call("answerCallbackQuery", {
             "callback_query_id": callback_query_id, "text": text}))
+
+    def send_message_draft(self, chat_id: int, draft_id: int, text: str,
+                           message_thread_id: int | None = None) -> bool:
+        """Ephemeral private-chat activity/status preview (sendMessageDraft)."""
+        if not draft_id:
+            raise ValueError("draft_id must be non-zero")
+        return bool(self.call("sendMessageDraft", {
+            "chat_id": chat_id, "draft_id": draft_id,
+            "text": (text or "")[:4096],
+            "message_thread_id": message_thread_id}))
+
+    def edit_message_reply_markup(self, chat_id: int, message_id: int,
+                                  buttons: list | None = None) -> dict:
+        return self.call("editMessageReplyMarkup", {
+            "chat_id": chat_id, "message_id": message_id,
+            "reply_markup": {"inline_keyboard": buttons or []}})
 
     # -- bot profile ---------------------------------------------------
     def set_my_description(self, description: str) -> bool:
@@ -706,6 +723,23 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--buttons",
                    help='inline keyboard as JSON rows of {text, callback_data}')
 
+    p = sub.add_parser("send-draft")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--draft-id", type=int, required=True)
+    p.add_argument("--text")
+    p.add_argument("--text-stdin", action="store_true")
+    p.add_argument("--empty", action="store_true")
+    p.add_argument("--thread-id", type=int)
+
+    p = sub.add_parser("send-buttons")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--decision-id", required=True)
+    p.add_argument("--text")
+    p.add_argument("--text-stdin", action="store_true")
+    p.add_argument("--reply-to", type=int)
+    p.add_argument("--button", action="append", required=True,
+                   help='repeatable, as "label=value" with an ASCII slug value')
+
     p = sub.add_parser("send-chat-action")
     p.add_argument("--chat-id", type=int, required=True)
     p.add_argument("--action", default="typing", choices=sorted(CHAT_ACTIONS))
@@ -733,14 +767,16 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("download-file")
     p.add_argument("--file-id")
     p.add_argument("--file-path")
-    p.add_argument("--dest", required=True)
+    p.add_argument("--dest")
+    p.add_argument("--out", dest="dest_out")
     p.add_argument("--overwrite", action="store_true")
     p.add_argument("--max-bytes", type=int, default=DEFAULT_MAX_DOWNLOAD_BYTES)
 
     for name in ("send-document", "send-photo", "send-voice"):
         p = sub.add_parser(name)
         p.add_argument("--chat-id", type=int, required=True)
-        p.add_argument("--path", required=True)
+        p.add_argument("--path")
+        p.add_argument("--file", dest="path_file")
         p.add_argument("--caption")
         p.add_argument("--reply-to", type=int)
         p.add_argument("--thread-id", type=int)
@@ -812,6 +848,41 @@ def main(argv: list[str] | None = None) -> int:
                 args.chat_id, _read_text_arg(args), reply_to_message_id=args.reply_to,
                 parse_mode=args.parse_mode, message_thread_id=args.thread_id,
                 buttons=buttons)
+        elif args.command == "send-draft":
+            text = "" if args.empty else _read_text_arg(args)
+            result = client.send_message_draft(
+                args.chat_id, args.draft_id, text,
+                message_thread_id=args.thread_id)
+            if text:
+                state_dir = Path(os.environ.get(
+                    "TG_BRIDGE_STATE",
+                    Path(__file__).resolve().parent.parent / "state"))
+                marker_dir = state_dir / "drafts"
+                marker_dir.mkdir(parents=True, exist_ok=True)
+                (marker_dir / f"{args.draft_id}.json").write_text(
+                    json.dumps({"draft_id": args.draft_id}), encoding="utf-8")
+        elif args.command == "send-buttons":
+            if not (1 <= len(args.button) <= 8):
+                parser.error("send-buttons needs between 1 and 8 buttons")
+            if not all(ch.isascii() and (ch.isalnum() or ch in "-_")
+                       for ch in args.decision_id):
+                parser.error("--decision-id must be an ASCII slug")
+            rows = []
+            for spec in args.button:
+                label, sep, value = spec.rpartition("=")
+                label, value = label.strip(), value.strip()
+                if not sep or not label or not value:
+                    parser.error('each --button must be "label=value"')
+                if not all(ch.isascii() and (ch.isalnum() or ch in "-_")
+                           for ch in value):
+                    parser.error("button values must be ASCII slugs")
+                callback_data = f"pishi:{args.decision_id}:{value}"
+                if len(callback_data.encode("utf-8")) > 64:
+                    parser.error("decision-id plus button value is too long")
+                rows.append([{"text": label, "callback_data": callback_data}])
+            result = client.send_message(
+                args.chat_id, _read_text_arg(args),
+                reply_to_message_id=args.reply_to, buttons=rows)
         elif args.command == "send-chat-action":
             result = client.send_chat_action(args.chat_id, args.action, args.thread_id)
         elif args.command == "set-reaction":
@@ -826,17 +897,20 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "get-file":
             result = client.get_file(args.file_id)
         elif args.command == "download-file":
+            dest = args.dest or args.dest_out
+            if not dest:
+                parser.error("download-file needs --dest or --out")
             result = client.download_file(
-                args.dest, file_id=args.file_id, file_path=args.file_path,
+                dest, file_id=args.file_id, file_path=args.file_path,
                 max_bytes=args.max_bytes, overwrite=args.overwrite)
         elif args.command == "send-document":
-            result = client.send_document(args.chat_id, args.path, args.caption,
+            result = client.send_document(args.chat_id, args.path or args.path_file, args.caption,
                                           args.reply_to, args.thread_id)
         elif args.command == "send-photo":
-            result = client.send_photo(args.chat_id, args.path, args.caption,
+            result = client.send_photo(args.chat_id, args.path or args.path_file, args.caption,
                                        args.reply_to, args.thread_id)
         elif args.command == "send-voice":
-            result = client.send_voice(args.chat_id, args.path, args.caption,
+            result = client.send_voice(args.chat_id, args.path or args.path_file, args.caption,
                                        args.reply_to, args.thread_id)
         elif args.command == "set-description":
             result = client.set_my_description(sys.stdin.read().strip())
