@@ -18,12 +18,12 @@ sys.path.insert(0, str(BRIDGE_DIR / "connector"))
 import tg  # noqa: E402
 from bridge_lib import (  # noqa: E402
     APPROVED_START_TEXT, OWNER_WELCOME_TEXT, STRANGER_START_TEXT,
-    Config, QueueStore, approve_contact, contact_text,
+    Config, QueueStore, approve_contact, contact_text, delete_sweep,
     decline_contact, hook_decision, normalize_update, relevance,
     revoke_contact)
 from listener import (  # noqa: E402
-    Listener, StatusKeeper, TypingKeeper, parse_instant_command,
-    parse_owner_command)
+    Listener, StatusKeeper, TypingKeeper, parse_delete_command,
+    parse_instant_command, parse_owner_command)
 import worker  # noqa: E402
 
 OWNER = 111
@@ -116,6 +116,18 @@ class FakeClient:
     def answer_guest_query(self, guest_query_id, text, parse_mode=None):
         self.calls.append(("answerGuestQuery", guest_query_id, text))
         return {"inline_message_id": "guest-inline-1"}
+
+    def get_chat_member(self, chat_id, user_id):
+        self.calls.append(("getChatMember", chat_id, user_id))
+        if getattr(self, "member_error", None) is not None:
+            raise self.member_error
+        return getattr(self, "member", {"status": "member"})
+
+    def delete_message(self, chat_id, message_id):
+        if getattr(self, "delete_error", None) is not None:
+            raise self.delete_error
+        self.calls.append(("deleteMessage", chat_id, message_id))
+        return True
 
     def forward_message(self, chat_id, from_chat_id, message_id):
         if getattr(self, "forward_error", None) is not None:
@@ -2351,3 +2363,459 @@ class TestLunaAdditions(TempStoreMixin, unittest.TestCase):
         self.assertNotIn("owner_ids", public)
         self.assertEqual(public["owner_count"], 1)
         self.assertEqual(public["chat_contact_ids"], [STRANGER])
+
+
+class TestUrlKeywordAndGuardian(unittest.TestCase):
+    """2026-12-30 regressions: URL-only group message + guardian restart."""
+
+    def group_rec(self, uid, text, from_id=STRANGER, **extra):
+        return normalize_update(update(
+            uid, chat_id=GROUP, chat_type="supergroup",
+            from_id=from_id, text=text, **extra))
+
+    def test_url_only_group_message_not_addressed(self):
+        cfg = make_cfg(bot_name_keywords=["Muse", "Pishi"])
+        rec = self.group_rec(1, "https://muse.ai/peer/accept?pv=abc#x")
+        self.assertEqual(relevance(rec, cfg),
+                         ("drop", "group_not_addressed"))
+        rec = self.group_rec(2, "muse.ai/peer/accept")
+        self.assertEqual(relevance(rec, cfg),
+                         ("drop", "group_not_addressed"))
+        rec = self.group_rec(3, "www.muse.ai")
+        self.assertEqual(relevance(rec, cfg),
+                         ("drop", "group_not_addressed"))
+
+    def test_keyword_plus_url_still_queued(self):
+        cfg = make_cfg(bot_name_keywords=["Muse", "Pishi"])
+        rec = self.group_rec(1, "Pishi https://muse.ai/peer/accept?pv=abc")
+        self.assertEqual(relevance(rec, cfg), ("queue", "group_keyword"))
+        rec = self.group_rec(2, "Muse, look https://example.com/x")
+        self.assertEqual(relevance(rec, cfg), ("queue", "group_keyword"))
+
+    def test_url_in_caption_not_addressed(self):
+        cfg = make_cfg(bot_name_keywords=["Muse", "Pishi"])
+        rec = self.group_rec(1, "", caption="https://muse.ai/peer/accept")
+        self.assertEqual(relevance(rec, cfg),
+                         ("drop", "group_not_addressed"))
+        rec = self.group_rec(2, "", caption="Pishi https://muse.ai/x")
+        self.assertEqual(relevance(rec, cfg), ("queue", "group_keyword"))
+
+    def test_mention_inside_url_not_addressed(self):
+        cfg = make_cfg(bot_name_keywords=["Muse", "Pishi"])
+        rec = self.group_rec(
+            1, f"https://example.com/@{cfg.bot_username}")
+        self.assertEqual(relevance(rec, cfg),
+                         ("drop", "group_not_addressed"))
+        rec = self.group_rec(2, f"@{cfg.bot_username} hi")
+        self.assertEqual(relevance(rec, cfg), ("queue", "group_mention"))
+
+    def test_conversation_log_uses_actual_sender_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "conversation.md"
+            record = {"update_id": 7, "text": "hello link",
+                      "from_name": "Naku", "from_username": "someone",
+                      "is_owner": False}
+            self.assertTrue(worker.append_conversation_log(
+                log, record, "reply", GROUP))
+            text = log.read_text(encoding="utf-8")
+            self.assertIn("**Naku:** hello link", text)
+            record2 = {"update_id": 8, "text": "anon", "is_owner": False}
+            worker.append_conversation_log(log, record2, "reply", GROUP)
+            self.assertIn("**Unknown sender:** anon",
+                          log.read_text(encoding="utf-8"))
+
+    def decide(self, **kw):
+        base = dict(pending_ids=[], stale_claimed_ids=[], reasons={},
+                    heartbeat_age=1, meta={}, now=100000.0)
+        base.update(kw)
+        return hook_decision(**base)
+
+    def test_stale_heartbeat_always_restart_first(self):
+        for age in (91, 600, 5000):
+            result = self.decide(heartbeat_age=age)
+            self.assertEqual(result["decision"], "wake")
+            self.assertEqual(result["reason"], "telegram_listener_stale")
+            self.assertEqual(result["payload"]["action"],
+                             "restart_listener_first")
+
+    def test_fresh_heartbeat_no_stale_wake(self):
+        for age in (0, 75, 90):
+            self.assertEqual(
+                self.decide(heartbeat_age=age)["decision"], "silent")
+
+    def test_stale_heartbeat_rewakes_after_120s_not_600(self):
+        meta = {"last_stale_wake": 100000.0 - 60}
+        self.assertEqual(self.decide(heartbeat_age=300, meta=meta)
+                         ["decision"], "silent")
+        meta = {"last_stale_wake": 100000.0 - 121}
+        result = self.decide(heartbeat_age=300, meta=meta)
+        self.assertEqual(result["decision"], "wake")
+        self.assertEqual(result["payload"]["action"],
+                         "restart_listener_first")
+
+    def test_pending_with_stale_heartbeat_carries_restart_action(self):
+        meta = {"last_stale_wake": 100000.0 - 10}
+        result = self.decide(pending_ids=[5],
+                             reasons={5: "owner_private"},
+                             heartbeat_age=300, meta=meta)
+        self.assertEqual(result["reason"], "telegram_pending")
+        self.assertEqual(result["payload"]["action"],
+                         "restart_listener_first")
+
+    def test_start_listener_dry_run_decisions(self):
+        import os
+        import shutil
+        import subprocess
+        if not shutil.which("pgrep"):
+            self.skipTest("pgrep unavailable")
+        script_src = BRIDGE_DIR / "start_listener.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            shutil.copy(script_src, base / "start_listener.sh")
+            (base / "state").mkdir()
+            env = dict(os.environ, TG_BRIDGE_DRY_RUN="1")
+            # No listener, stale heartbeat -> would start.
+            (base / "state" / "heartbeat.json").write_text(
+                json.dumps({"ts": time.time() - 5000}))
+            out = subprocess.run(
+                ["bash", str(base / "start_listener.sh")],
+                capture_output=True, text=True, env=env, timeout=30)
+            self.assertIn("would start listener", out.stdout)
+            # Fake listener process whose cmdline contains the path.
+            fake = subprocess.Popen(
+                ["bash", "-c", 'exec -a "$0" sleep 30',
+                 str(base / "listener.py")])
+            try:
+                time.sleep(0.3)
+                out = subprocess.run(
+                    ["bash", str(base / "start_listener.sh")],
+                    capture_output=True, text=True, env=env, timeout=30)
+                self.assertIn("would restart stale listener", out.stdout)
+                # Fresh heartbeat -> leave it alone.
+                (base / "state" / "heartbeat.json").write_text(
+                    json.dumps({"ts": time.time()}))
+                out = subprocess.run(
+                    ["bash", str(base / "start_listener.sh")],
+                    capture_output=True, text=True, env=env, timeout=30)
+                self.assertIn("already running", out.stdout)
+            finally:
+                fake.terminate()
+                fake.wait(timeout=10)
+
+
+class TestDeleteOwnMessage(TempStoreMixin, unittest.TestCase):
+    def make_listener(self, client, **cfg_over):
+        cfg = make_cfg(**cfg_over)
+        cfg.state_dir = self.state_dir
+        return Listener(client, self.store, lambda: cfg)
+
+    def reply_update(self, uid, *, target_id=900, target_from=BOT_ID,
+                     **kw):
+        return update(uid, reply_to_message={
+            "message_id": target_id,
+            "from": {"id": target_from, "is_bot": target_from == BOT_ID}},
+            **kw)
+
+    def test_parse_delete_command(self):
+        self.assertEqual(parse_delete_command("/delete"), (None, False, None, False))
+        self.assertEqual(parse_delete_command("/delete 42"), (42, False, None, False))
+        self.assertEqual(parse_delete_command("Delete"), (None, False, None, False))
+        self.assertEqual(parse_delete_command("حذف"), (None, True, None, False))
+        self.assertEqual(parse_delete_command("پاک کن"), (None, True, None, False))
+        self.assertIsNone(parse_delete_command("delete this please"))
+        self.assertIsNone(parse_delete_command("/delete abc"))
+        self.assertIsNone(parse_delete_command("/delete@other_bot 1",
+                                               "my_bot"))
+
+    def test_owner_reply_delete_private_and_group(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        counters = listener.process_updates([
+            self.reply_update(1, text="حذف"),
+            self.reply_update(2, chat_id=GROUP, chat_type="supergroup",
+                              text="/delete"),
+        ])
+        self.assertEqual(counters["commands"], 2)
+        self.assertEqual(counters["queued"], 0)
+        deletes = [c for c in client.calls if c[0] == "deleteMessage"]
+        # target + owner's command message, in each chat
+        self.assertEqual(deletes, [
+            ("deleteMessage", OWNER, 900), ("deleteMessage", OWNER, 10),
+            ("deleteMessage", GROUP, 900), ("deleteMessage", GROUP, 20)])
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertEqual(sent, ["حذف شد 🗑️", "Deleted 🗑️"])
+
+    def test_delete_by_id_and_api_failure_honest(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        listener.process_updates([update(1, text="/delete 777")])
+        self.assertIn(("deleteMessage", OWNER, 777), client.calls)
+        client2 = FakeClient()
+        client2.delete_error = tg.TelegramError(
+            "Bad Request: message can't be deleted")
+        listener2 = self.make_listener(client2)
+        listener2.process_updates([update(2, text="/delete 778")])
+        sent = [c[2] for c in client2.calls if c[0] == "sendMessage"]
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Couldn't delete", sent[0])
+        self.assertNotIn("Deleted 🗑️", sent)
+
+    def test_non_owner_and_non_bot_target_never_delete(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        counters = listener.process_updates([
+            self.reply_update(1, chat_id=GROUP, chat_type="supergroup",
+                              from_id=STRANGER, text="delete"),
+            self.reply_update(2, chat_id=GROUP, chat_type="supergroup",
+                              from_id=STRANGER, text="/delete 900"),
+            # owner replying to someone else's message: silent in group
+            self.reply_update(3, chat_id=GROUP, chat_type="supergroup",
+                              target_from=STRANGER, text="delete"),
+            # owner in a non-allowlisted group: silent
+            self.reply_update(4, chat_id=-100123, chat_type="supergroup",
+                              text="delete"),
+        ])
+        self.assertEqual(counters["queued"], 0)
+        self.assertEqual(
+            [c for c in client.calls if c[0] == "deleteMessage"], [])
+        self.assertEqual(
+            [c for c in client.calls if c[0] == "sendMessage"], [])
+        # private owner reply to non-bot: brief note, no delete
+        listener.process_updates([
+            self.reply_update(5, target_from=STRANGER, text="delete")])
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertEqual(sent, ["I can only delete my own messages."])
+
+    def test_tg_client_delete_message(self):
+        sent = []
+        client = tg.TelegramClient(
+            transport=lambda m, p, f: sent.append((m, p)) or True)
+        self.assertTrue(client.delete_message(OWNER, 42))
+        self.assertEqual(sent, [("deleteMessage", {
+            "chat_id": OWNER, "message_id": 42})])
+        with self.assertRaises(ValueError):
+            client.delete_message(None, 42)
+
+
+class TestBulkDeleteAndTracking(TempStoreMixin, unittest.TestCase):
+    def make_listener(self, client):
+        cfg = make_cfg()
+        cfg.state_dir = self.state_dir
+        return Listener(client, self.store, lambda: cfg)
+
+    def test_parse_bulk_forms(self):
+        self.assertEqual(parse_delete_command("delete your messages"),
+                         (None, False, None, True))
+        self.assertEqual(parse_delete_command("delete your last message"),
+                         (None, False, 1, False))
+        self.assertEqual(
+            parse_delete_command("delete your last 5 messages"),
+            (None, False, 5, False))
+        self.assertEqual(parse_delete_command("delete all your messages"),
+                         (None, False, None, True))
+        self.assertEqual(parse_delete_command("پیام‌هات رو پاک کن"),
+                         (None, True, None, True))
+        self.assertEqual(parse_delete_command("آخرین پیامت رو حذف کن"),
+                         (None, True, 1, False))
+        self.assertEqual(parse_delete_command("۵ پیام آخرت رو پاک کن"),
+                         (None, True, 5, False))
+        self.assertIsNone(parse_delete_command("delete messages"))
+        self.assertIsNone(parse_delete_command("delete your message please now ok"))
+
+    def test_tracking_record_recent_forget(self):
+        self.store.record_sent_messages(OWNER, [1, 2, 3])
+        self.store.record_sent_messages(GROUP, [9])
+        self.assertEqual(self.store.recent_sent_messages(OWNER, 2), [3, 2])
+        self.store.forget_sent_messages(OWNER, [3])
+        self.assertEqual(self.store.recent_sent_messages(OWNER, 10), [2, 1])
+        self.assertEqual(self.store.recent_sent_messages(GROUP, 10), [9])
+
+    def test_tracked_client_records_sends(self):
+        from bridge_lib import TrackedClient
+        client = TrackedClient(FakeClient(), self.store)
+        client.send_message(OWNER, "hi")
+        self.assertEqual(self.store.recent_sent_messages(OWNER, 10), [999])
+        client.delete_message(OWNER, 999)
+        self.assertEqual(self.store.recent_sent_messages(OWNER, 10), [])
+
+    def test_bulk_delete_owner_and_non_owner(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        self.store.record_sent_messages(OWNER, [101, 102, 103])
+        counters = listener.process_updates([
+            update(1, text="delete your last 2 messages"),
+            update(2, chat_id=GROUP, chat_type="supergroup",
+                   from_id=STRANGER, text="delete your messages"),
+        ])
+        self.assertEqual(counters["queued"], 0)
+        deletes = [c for c in client.calls if c[0] == "deleteMessage"]
+        self.assertEqual(deletes, [("deleteMessage", OWNER, 103),
+                                   ("deleteMessage", OWNER, 102),
+                                   ("deleteMessage", OWNER, 10)])
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertEqual(sent, ["Deleted 2 of my messages 🗑️"])
+        # Remaining tracked: 101 plus the confirmation (999).
+        self.assertEqual(self.store.recent_sent_messages(OWNER, 10),
+                         [999, 101])
+
+    def test_bulk_delete_failures_counted_and_none_tracked(self):
+        client = FakeClient()
+        listener = self.make_listener(client)
+        listener.process_updates([update(1, text="پیام‌هات رو پاک کن")])
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertIn("همه پیام‌هام", sent[0])
+        self.assertIn("0", sent[0])
+        self.store.record_sent_messages(OWNER, [201, 202])
+        client.delete_error = tg.TelegramError("message can't be deleted")
+        listener.process_updates(
+            [update(2, text="delete your messages")])
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertIn("Deleted all my messages here: 0", sent[-1])
+        # 201, 202 and the tracked earlier confirmation (999)
+        self.assertIn("3 couldn't be deleted", sent[-1])
+
+
+class TestDeleteSweep(TempStoreMixin, unittest.TestCase):
+    def seed_group(self):
+        for i, mid in enumerate([1000, 2000]):
+            self.store.ingest(i + 1, {"update_id": i + 1, "chat_id": GROUP,
+                                      "message_id": mid,
+                                      "reply_to_message_id": 900 + i})
+
+    def test_sweep_plain_member_windows(self):
+        self.seed_group()
+        self.store.record_sent_messages(GROUP, [5000])
+        client = FakeClient(); client.member = {"status": "member"}
+        result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                              is_group=True)
+        self.assertTrue(result["ok"])
+        deletes = [c[2] for c in client.calls if c[0] == "deleteMessage"]
+        self.assertIn(1001, deletes)      # window after incoming
+        self.assertIn(998, deletes)       # window -2
+        self.assertIn(900, deletes)       # replied-to
+        self.assertIn(5000, deletes)      # tracked
+        self.assertEqual(result["deleted"], len(deletes))
+        self.assertEqual(result["failed"], 0)
+
+    def test_sweep_refuses_delete_admin(self):
+        self.seed_group()
+        for member in ({"status": "administrator",
+                        "can_delete_messages": True},
+                       {"status": "creator"}):
+            client = FakeClient(); client.member = member
+            result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                                  is_group=True)
+            self.assertEqual(result["refused"], "delete_admin_right")
+            self.assertEqual(
+                [c for c in client.calls if c[0] == "deleteMessage"], [])
+
+    def test_sweep_admin_without_delete_right_ok(self):
+        self.seed_group()
+        client = FakeClient()
+        client.member = {"status": "administrator",
+                         "can_delete_messages": False}
+        result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                              is_group=True)
+        self.assertTrue(result["ok"])
+
+    def test_sweep_refuses_not_member(self):
+        self.seed_group()
+        for member in ({"status": "left"}, {"status": "kicked"}):
+            client = FakeClient(); client.member = member
+            result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                                  is_group=True)
+            self.assertEqual(result["refused"], "not_member")
+            self.assertEqual(
+                [c for c in client.calls if c[0] == "deleteMessage"], [])
+        client = FakeClient()
+        client.member_error = tg.TelegramError("bot is not a member")
+        result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                              is_group=True)
+        self.assertEqual(result["refused"], "not_member")
+
+    def test_sweep_cap_and_429_stop(self):
+        self.seed_group()
+        client = FakeClient(); client.member = {"status": "restricted"}
+        result = delete_sweep(self.store, make_cfg(), client, GROUP,
+                              is_group=True, cap=10)
+        self.assertEqual(result["attempted"], 10)
+        client2 = FakeClient(); client2.member = {"status": "member"}
+        client2.delete_error = tg.RateLimitError(30)
+        result = delete_sweep(self.store, make_cfg(), client2, GROUP,
+                              is_group=True)
+        self.assertEqual(result["refused"], "rate_limited")
+        self.assertEqual(result["attempted"], 1)
+        self.assertEqual(result["deleted"], 0)
+
+    def test_delete_all_tracked_no_cap_listener(self):
+        cfg = make_cfg(); cfg.state_dir = self.state_dir
+        client = FakeClient()
+        listener = Listener(client, self.store, lambda: cfg)
+        self.store.record_sent_messages(GROUP, list(range(1000, 1120)))
+        listener.process_updates([update(
+            1, chat_id=GROUP, chat_type="supergroup",
+            text="delete your messages")])
+        deletes = [c for c in client.calls if c[0] == "deleteMessage"]
+        self.assertEqual(len(deletes), 121)  # 120 tracked + command
+        sent = [c[2] for c in client.calls if c[0] == "sendMessage"]
+        self.assertIn("Deleted all my messages here: 120", sent[-1])
+        # non-owner all-delete ignored
+        client2 = FakeClient()
+        listener2 = Listener(client2, self.store, lambda: cfg)
+        self.store.record_sent_messages(GROUP, [777])
+        listener2.process_updates([update(
+            2, chat_id=GROUP, chat_type="supergroup", from_id=STRANGER,
+            text="delete all your messages")])
+        self.assertEqual(
+            [c for c in client2.calls if c[0] == "deleteMessage"], [])
+
+
+class TestMtprotoDisabledByDefault(unittest.TestCase):
+    """Optional MTProto: disabled, no login, no secrets, no network."""
+
+    def test_config_defaults_disabled(self):
+        cfg = Config({})
+        self.assertFalse(cfg.mtproto_enabled)
+        self.assertEqual(cfg.mtproto_session_path, "state/mtproto.session")
+        self.assertFalse(cfg.public_dict()["mtproto_enabled"])
+        self.assertNotIn("api_hash", json.dumps(cfg.public_dict()))
+
+    def test_status_safe_and_no_secret_leakage(self):
+        import os
+        from unittest import mock
+        import mtproto_client
+        env = {"TG_MTPROTO_API_ID": "123456",
+               "TG_MTPROTO_API_HASH": "deadbeefsecret"}
+        with mock.patch.dict(os.environ, env):
+            st = mtproto_client.status({})
+        self.assertFalse(st["mtproto_enabled"])
+        self.assertTrue(st["api_credentials_in_env"])
+        self.assertNotIn("deadbeefsecret", json.dumps(st))
+        self.assertNotIn("123456", json.dumps(st))
+
+    def test_all_actions_refuse_when_disabled(self):
+        import io
+        from contextlib import redirect_stdout
+        import mtproto_client
+        for argv in (["connect"], ["whoami"], ["list-chats"],
+                     ["read-history", "123"], ["send", "123", "hi"],
+                     ["delete", "123", "1"]):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = mtproto_client.main(argv)
+            self.assertEqual(rc, 3, argv)
+            self.assertIn("disabled", buf.getvalue())
+
+    def test_enabled_without_credentials_or_library_refuses(self):
+        import mtproto_client
+        with self.assertRaises(mtproto_client.MtprotoNoCredentials):
+            import os
+            from unittest import mock
+            with mock.patch.dict(os.environ, {}, clear=True):
+                mtproto_client.credentials()
+
+    def test_listener_worker_do_not_import_mtproto(self):
+        for name in ("listener.py", "worker.py"):
+            src = (BRIDGE_DIR / name).read_text(encoding="utf-8")
+            self.assertNotIn("mtproto_client", src, name)
+            self.assertNotIn("telethon", src.lower(), name)
