@@ -156,17 +156,86 @@ class TypingKeeper:
             entry["thread"].join(timeout=join_timeout)
 
 
+class StatusKeeper:
+    """Live high-level activity draft in the owner's private chat.
+
+    Shows pipeline stages (received, waking, reviewing, working) as an
+    ephemeral sendMessageDraft until the agent takes the draft over
+    (marker file written by tg.py send-draft) or the record is handled.
+    Never private reasoning or sensitive details.
+    """
+
+    def __init__(self, client, store: QueueStore, *, max_seconds: float = 600.0):
+        self.client = client
+        self.store = store
+        self.max_seconds = max_seconds
+        self._lock = threading.Lock()
+        self._active: dict[int, threading.Thread] = {}
+
+    def start(self, chat_id: int, update_id: int, *, decision: bool = False) -> None:
+        with self._lock:
+            if update_id in self._active and self._active[update_id].is_alive():
+                return
+            thread = threading.Thread(
+                target=self._run, args=(chat_id, update_id, decision),
+                name=f"status-{update_id}", daemon=True)
+            self._active[update_id] = thread
+            thread.start()
+
+    def _run(self, chat_id: int, update_id: int, decision: bool) -> None:
+        started = time.time()
+        last_text = None
+        last_sent = 0.0
+        marker = self.store.dir / "drafts" / f"{update_id}.json"
+        try:
+            while time.time() - started < self.max_seconds:
+                if marker.exists():
+                    return
+                if self.store.status_of(update_id) not in ("pending", "claimed"):
+                    return
+                elapsed = time.time() - started
+                first = "🐱 تصمیمت رسید" if decision else "🐱 پیامت رسید"
+                lines = [first, "• دارم بیدار می‌شم…"]
+                if elapsed >= 8:
+                    lines.append("• دارم بر اساس تصمیمت ادامه می‌دم…"
+                                 if decision else
+                                 "• دارم پیامت رو بررسی می‌کنم…")
+                if elapsed >= 20:
+                    lines.append("• دارم روی جواب کار می‌کنم…")
+                if elapsed >= 45:
+                    lines.append("• هنوز دارم جواب رو آماده می‌کنم…")
+                if elapsed >= 90:
+                    lines.append("• یکم طول کشید؛ هنوز دارم ادامه می‌دم…")
+                text = "\n".join(lines)
+                if text != last_text or time.time() - last_sent >= 20:
+                    try:
+                        self.client.send_message_draft(chat_id, update_id, text)
+                    except Exception as exc:
+                        log.warning("status draft failed: %s", exc)
+                        return
+                    last_text = text
+                    last_sent = time.time()
+                time.sleep(1)
+        finally:
+            with self._lock:
+                self._active.pop(update_id, None)
+
+
 class Listener:
     def __init__(self, client, store: QueueStore, config_loader,
-                 *, typing: TypingKeeper | None = None):
+                 *, typing: TypingKeeper | None = None,
+                 status: StatusKeeper | None = None):
         self.client = client
         self.store = store
         self.config_loader = config_loader  # callable -> Config (reloaded)
         self.typing = typing
+        self.status = status
         self.stop_event = threading.Event()
         self.last_poll_ok: float | None = None
         self.last_error: str | None = None
         self.started_at = time.time()
+        self._awaiting_post_until = 0.0
+        self._awaiting_reminder_until = 0.0
         self._heartbeat_thread: threading.Thread | None = None
 
     # -- one batch -------------------------------------------------------
@@ -264,6 +333,40 @@ class Listener:
                         callback.get("id"), "🐱 Assistant is thinking…")
                 except Exception as exc:
                     log.warning("answerCallbackQuery failed: %s", exc)
+                continue
+            callback = update.get("callback_query")
+            if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith("pishi:quick:"):
+                record = self._quick_record(callback, cfg, update_id)
+                if record is None:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason="quick_denied")
+                    counters["duplicates" if result["duplicate"]
+                             else "dropped"] += 1
+                    continue
+                result = self.store.ingest(update_id, record)
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["queued"] += 1
+                try:
+                    self.client.answer_callback_query(
+                        callback.get("id"), "⚡ انجامش می‌دم")
+                except Exception:
+                    pass
+                self._signal(record)
+                continue
+            if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith(
+                        ("pishi:ui:", "pishi:contact:", "pishi:access:",
+                         "pishi:rem:", "pishi:limit:", "pishi:music:")):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="ui_callback")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                self._handle_ui_callback(callback, cfg)
                 continue
             # Guest Chat Mode: @mentioned in a chat the bot is not a
             # member of. Queue the one message; the agent answers via
@@ -372,6 +475,51 @@ class Listener:
                 except Exception as exc:
                     log.warning("approved /start notice failed: %s", exc)
                 continue
+            if (record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")
+                    and time.time() < self._awaiting_reminder_until
+                    and (record.get("text") or "").strip()
+                    and not (record.get("text") or "").strip().startswith("/")):
+                self._awaiting_reminder_until = 0.0
+                result = self.store.ingest(
+                    update_id, None, drop_reason="ui_reminder")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                try:
+                    text = self._add_reminder(record["text"].strip(),
+                                              record.get("chat_id"))
+                    screen, buttons = self._menu_screen("reminders", cfg)
+                    self.client.send_message(
+                        record.get("chat_id"), f"{text}\n\n{screen}",
+                        buttons=buttons)
+                except Exception as exc:
+                    log.warning("ui reminder failed: %s", exc)
+                continue
+            if (record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")
+                    and time.time() < self._awaiting_post_until
+                    and (record.get("text") or "").strip()
+                    and not (record.get("text") or "").strip().startswith("/")):
+                self._awaiting_post_until = 0.0
+                result = self.store.ingest(
+                    update_id, None, drop_reason="ui_post")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                try:
+                    text = self._post_command(record["text"].strip())
+                    screen, buttons = self._menu_screen("channels", cfg)
+                    self.client.send_message(
+                        record.get("chat_id"), f"📢 {text}\n\n{screen}",
+                        buttons=buttons)
+                except Exception as exc:
+                    log.warning("ui post failed: %s", exc)
+                continue
             contact = None
             if (record.get("chat_type") == "private"
                     and record.get("from_id") not in cfg.owner_ids
@@ -390,6 +538,14 @@ class Listener:
                          record["from_id"])
                 decision, reason = "queue", "pairing_first_owner"
                 cfg = self.config_loader()
+            if decision == "queue" and reason == "contact_chat":
+                blocked = self._chat_limit_block(record, cfg)
+                if blocked:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason=blocked)
+                    counters["duplicates" if result["duplicate"]
+                             else "dropped"] += 1
+                    continue
             if decision == "queue":
                 record["reason"] = reason
                 record["is_owner"] = record.get("from_id") in cfg.owner_ids
@@ -497,55 +653,491 @@ class Listener:
         except Exception as exc:
             log.warning("contact notice failed: %s", exc)
 
+    # -- inline-button menu UI (owner private chat) --------------------
+    @staticmethod
+    def _btn(text, data):
+        return {"text": text, "callback_data": data}
+
+    def _menu_screen(self, name, cfg=None):
+        b = self._btn
+        back = [b("🏠 منوی اصلی", "pishi:ui:main")]
+        if name == "status":
+            summary = self.store.summary()
+            counts = summary.get("counts") or {}
+            contacts = self.store.contacts_summary()
+            text = ("📊 وضعیت پل\n"
+                    "━━━━━━━━━━\n"
+                    f"🟢 listener فعاله\n"
+                    f"Queue: pending={counts.get('pending', 0)} "
+                    f"claimed={counts.get('claimed', 0)} "
+                    f"handled={counts.get('handled', 0)}\n"
+                    f"📥 در صف: {counts.get('pending', 0)} · "
+                    f"⚙️ در حال انجام: {counts.get('claimed', 0)} · "
+                    f"✅ انجام‌شده: {counts.get('handled', 0)}\n"
+                    f"🔑 دسترسی گفتگو: {len(getattr(cfg, 'chat_contact_ids', []) or []) if cfg else 0} نفر\n"
+                    f"👥 مخاطب‌ها: تأییدشده {contacts.get('approved', 0)} · "
+                    f"در انتظار {contacts.get('pending', 0)}\n"
+                    f"📢 کانال‌ها: {len(self.store.list_channels())}\n"
+                    f"⏱ آپتایم: {int(time.time() - self.started_at)} ثانیه")
+            return text, [[b("🔄 تازه‌سازی", "pishi:ui:status")], back]
+        if name == "help":
+            text = ("❓ راهنمای دستیار 🐱\n"
+                    "━━━━━━━━━━\n"
+                    "💬 فقط پیام بفرست؛ همین‌جا جواب می‌دم.\n"
+                    "👀 یعنی پیامت رو دیدم و دارم روش کار می‌کنم.\n"
+                    "👥 مخاطب تأییدشده: پیامش برای تو فوروارد می‌شه.\n"
+                    "🏠 از دکمه‌های منو وضعیت، مخاطب‌ها و کانال‌ها رو مدیریت کن.\n"
+                    "⌨️ کامندها هم هنوز کار می‌کنن: /start /status /cancel")
+            return text, [back]
+        if name == "contacts":
+            contacts = self.store.list_contacts()
+            if not contacts:
+                return ("👥 مخاطب‌ها\n━━━━━━━━━━\n"
+                        "هنوز کسی از طریق ربات درخواست نداده."), [back]
+            lines = ["👥 مخاطب‌ها", "━━━━━━━━━━"]
+            rows = []
+            icons = {"approved": "✅", "pending": "⏳", "declined": "🚫"}
+            for entry in contacts[:10]:
+                label = entry.get("name") or "ناشناس"
+                if entry.get("username"):
+                    label += f" @{entry['username']}"
+                lines.append(f"{icons.get(entry.get('status'), '•')} {label}")
+                uid = entry.get("user_id")
+                if entry.get("status") == "pending":
+                    rows.append([b(f"✅ تأیید {label}"[:60],
+                                   f"pishi:contact:approve:{uid}"),
+                                 b("🚫 رد", f"pishi:contact:decline:{uid}")])
+                elif entry.get("status") == "approved":
+                    rows.append([b(f"🗑 لغو تأیید {label}"[:60],
+                                   f"pishi:contact:revoke:{uid}")])
+            rows.append(back)
+            return "\n".join(lines), rows
+        if name == "access":
+            contacts = self.store.list_contacts()
+            chat_ids = set(getattr(cfg, "chat_contact_ids", []) or []) \
+                if cfg else set()
+            lines = ["🔑 دسترسی گفتگو با دستیار", "━━━━━━━━━━",
+                     "به هر کی دسترسی بدی، مستقیم با من صحبت می‌کنه؛",
+                     "جواب‌های معمولی می‌گیره، بدون اطلاعات شخصی تو",
+                     "و بدون اجازهٔ کار حساس. 👇"]
+            rows = []
+            if not contacts:
+                lines.append("")
+                lines.append("هنوز کسی به ربات پیام نداده. ازش بخواه")
+                lines.append("به @your_bot_username پیام بده تا اینجا بیاد.")
+            for entry in contacts[:10]:
+                label = entry.get("name") or "ناشناس"
+                if entry.get("username"):
+                    label += f" @{entry['username']}"
+                uid = entry.get("user_id")
+                if uid in chat_ids:
+                    lines.append(f"💬 {label} — دسترسی داره")
+                    rows.append([b(f"🔇 قطع دسترسی {label}"[:60],
+                                   f"pishi:access:toggle:{uid}")])
+                    limit = (getattr(cfg, "chat_limits", {}) or {}).get(
+                        str(uid), {}) if cfg else {}
+                    cap = limit.get("daily_cap", 50)
+                    cap_label = "نامحدود" if not cap else f"{cap}/روز"
+                    exp = limit.get("expires_at")
+                    exp_label = (time.strftime("%m/%d", time.localtime(exp))
+                                 if exp else "بدون انقضا")
+                    lines.append(f"   🛡️ سقف: {cap_label} · انقضا: {exp_label}")
+                    rows.append([
+                        b("🛡️ تغییر سقف روزانه", f"pishi:limit:cap:{uid}"),
+                        b("⏳ انقضای ۷روزه", f"pishi:limit:exp:{uid}")])
+                else:
+                    lines.append(f"• {label}")
+                    rows.append([b(f"💬 دسترسی بده به {label}"[:60],
+                                   f"pishi:access:toggle:{uid}")])
+            rows.append(back)
+            return "\n".join(lines), rows
+        if name == "quick":
+            return ("⚡ اکشن‌های سریع\n━━━━━━━━━━\n"
+                    "یکی رو بزن، بقیه‌ش با من:"), [
+                [b("📰 خلاصهٔ امروز", "pishi:quick:news"),
+                 b("🌤️ هوا چطوره؟", "pishi:quick:weather")],
+                [b("💡 یه ایده بده", "pishi:quick:idea"),
+                 b("🗓️ برنامهٔ امروزم", "pishi:quick:plan")],
+                [b("🎙️ جواب صوتی: " + ("روشن ✅" if getattr(cfg, "voice_reply", False) else "خاموش"),
+                   "pishi:ui:voice_toggle")],
+                [b("🗣️ صدای فارسی: " + ("Gemini (Kore)" if getattr(cfg, "voice_engine_fa", "pocket") == "gemini" else "آفلاین (pocket)"),
+                   "pishi:ui:voice_engine_toggle")],
+                back]
+        if name == "reminders":
+            items = self._load_reminders()
+            lines = ["⏰ یادآوری‌ها", "━━━━━━━━━━"]
+            rows = [[b("➕ یادآوری جدید", "pishi:ui:reminder_new")]]
+            if not items:
+                lines.append("هنوز یادآوری‌ای نداری.")
+            for item in items[:10]:
+                when = time.strftime("%m/%d %H:%M",
+                                     time.localtime(item["due_at"]))
+                lines.append(f"• {when} — {item['text'][:60]}")
+                rows.append([b(f"🗑 حذف: {item['text'][:40]}",
+                               f"pishi:rem:del:{item['id']}")])
+            rows.append(back)
+            return "\n".join(lines), rows
+        if name == "channels":
+            channels = self.store.list_channels()
+            if not channels:
+                return ("📢 کانال‌ها\n━━━━━━━━━━\n"
+                        "هنوز کانالی شناخته نشده. ربات رو ادمین کانال کن "
+                        "و یه پست بذار تا اینجا بیاد."), [back]
+            lines = ["📢 کانال‌ها", "━━━━━━━━━━"]
+            rows = [[b("✍️ پست جدید", "pishi:ui:post_new")]]
+            music_ids = set(getattr(cfg, "music_channel_ids", []) or [])
+            for ch in channels:
+                label = ch.get("title") or "بدون عنوان"
+                if ch.get("username"):
+                    label += f" @{ch['username']}"
+                is_music = ch.get("chat_id") in music_ids
+                lines.append(f"• {label}" + (" 🎵" if is_music else ""))
+                rows.append([b(
+                    ("🔇 قطع گرفتن موسیقی " if is_music
+                     else "🎵 گرفتن موسیقی ") + label[:40],
+                    f"pishi:music:toggle:{ch.get('chat_id')}")])
+            songs = self.store.list_channel_songs(5)
+            if songs["count"]:
+                lines.append(f"🎵 آهنگ‌های گرفته‌شده: {songs['count']}")
+                for song in songs["songs"][:5]:
+                    lines.append("   ♪ " + " - ".join(
+                        str(x) for x in (song.get("performer"),
+                                         song.get("title")) if x))
+            rows.append(back)
+            return "\n".join(lines), rows
+        if name == "cancel":
+            return ("⛔ لغو درخواست‌های در صف\n━━━━━━━━━━\n"
+                    "همهٔ درخواست‌های در صف و در حال انجام این چت "
+                    "لغو بشن؟"), [
+                [b("✅ بله، لغو کن", "pishi:ui:cancel_yes"),
+                 b("↩️ نه، برگرد", "pishi:ui:main")]]
+        text = ("🐱 سلام مالک! من دستیار‌ام ✨\n"
+                "━━━━━━━━━━\n"
+                "💬 هر کاری داشتی همین‌جا بگو، یا از منوی زیر انتخاب کن:")
+        return text, [
+            [b("📊 وضعیت", "pishi:ui:status"),
+             b("👥 مخاطب‌ها", "pishi:ui:contacts")],
+            [b("📢 کانال‌ها", "pishi:ui:channels"),
+             b("❓ راهنما", "pishi:ui:help")],
+            [b("⚡ اکشن‌های سریع", "pishi:ui:quick"),
+             b("⏰ یادآوری‌ها", "pishi:ui:reminders")],
+            [b("🔑 دسترسی گفتگو", "pishi:ui:access"),
+             b("⛔ لغو صف", "pishi:ui:cancel")]]
+
+    def _handle_ui_callback(self, callback, cfg):
+        sender = callback.get("from") or {}
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        data = str(callback.get("data") or "")
+        if (sender.get("id") not in cfg.owner_ids or sender.get("is_bot")
+                or chat.get("type") != "private"):
+            return
+        chat_id, message_id = chat.get("id"), message.get("message_id")
+        notice = "✓"
+        try:
+            if data.startswith("pishi:music:toggle:"):
+                channel_id = int(data.rsplit(":", 1)[-1])
+                if channel_id not in {c.get("chat_id")
+                                      for c in self.store.list_channels()}:
+                    raise ValueError("unknown channel")
+                enabled = channel_id not in cfg.music_channel_ids
+                cfg.set_music_channel(channel_id, enabled)
+                notice = "🎵 روشن شد" if enabled else "🔇 خاموش شد"
+                screen, buttons = self._menu_screen("channels", cfg)
+            elif data.startswith("pishi:rem:del:"):
+                rid = data.rsplit(":", 1)[-1]
+                items = [i for i in self._load_reminders()
+                         if str(i.get("id")) != rid]
+                self._save_reminders(items)
+                notice = "🗑 حذف شد"
+                screen, buttons = self._menu_screen("reminders", cfg)
+            elif data.startswith("pishi:limit:"):
+                _, _, kind, uid = data.split(":", 3)
+                user_id = int(uid)
+                if kind == "cap":
+                    current = (cfg.chat_limits.get(str(user_id)) or {}).get(
+                        "daily_cap", 50)
+                    nxt = {50: 10, 10: 200, 200: 0, 0: 50}.get(current, 50)
+                    cfg.set_chat_limit(user_id, daily_cap=nxt)
+                    notice = "🛡️ سقف عوض شد"
+                else:
+                    current_exp = (cfg.chat_limits.get(str(user_id))
+                                   or {}).get("expires_at")
+                    cfg.set_chat_limit(
+                        user_id,
+                        expires_at=None if current_exp
+                        else time.time() + 7 * 86400)
+                    notice = "⏳ انقضا عوض شد"
+                screen, buttons = self._menu_screen("access", cfg)
+            elif data == "pishi:ui:voice_engine_toggle":
+                cfg.set_voice_engine_fa(
+                    "pocket" if cfg.voice_engine_fa == "gemini" else "gemini")
+                notice = ("🗣️ Gemini (Kore)" if cfg.voice_engine_fa == "gemini"
+                          else "🗣️ آفلاین (pocket)")
+                screen, buttons = self._menu_screen("quick", cfg)
+            elif data == "pishi:ui:voice_toggle":
+                cfg.set_voice_reply(not cfg.voice_reply)
+                notice = "🎙️ روشن شد" if cfg.voice_reply else "🔇 خاموش شد"
+                screen, buttons = self._menu_screen("quick", cfg)
+            elif data == "pishi:ui:reminder_new":
+                self._awaiting_reminder_until = time.time() + 300
+                notice = "⏰"
+                screen = ("⏰ یادآوری رو این‌طوری بفرست:\n"
+                          "• «۱۰ دقیقه دیگه به یاشار زنگ بزن»\n"
+                          "• «۲ ساعت دیگه جلسه»\n"
+                          "• «ساعت ۱۸:۳۰ دارو»")
+                buttons = [[self._btn("↩️ انصراف", "pishi:ui:reminders")]]
+            elif data.startswith("pishi:access:toggle:"):
+                user_id = int(data.rsplit(":", 1)[-1])
+                enabled = user_id not in cfg.chat_contact_ids
+                cfg.set_chat_contact(user_id, enabled)
+                if enabled:
+                    approve_contact(self.store, cfg, self.client, user_id)
+                    notice = "💬 دسترسی داده شد"
+                    try:
+                        self.client.send_message(
+                            user_id,
+                            "🐱 سلام! من دستیار‌ام. مالک بهت دسترسی گفتگو "
+                            "داد؛ از حالا می‌تونی مستقیم باهام صحبت کنی ✨")
+                    except Exception:
+                        pass
+                else:
+                    notice = "🔇 دسترسی قطع شد"
+                screen, buttons = self._menu_screen("access", cfg)
+            elif data.startswith("pishi:contact:"):
+                _, _, action, uid = data.split(":", 3)
+                user_id = int(uid)
+                if action == "approve":
+                    approve_contact(self.store, cfg, self.client, user_id)
+                    notice = "✅ تأیید شد"
+                elif action == "decline":
+                    decline_contact(self.store, cfg, self.client, user_id)
+                    notice = "🚫 رد شد"
+                elif action == "revoke":
+                    revoke_contact(self.store, cfg, user_id)
+                    notice = "🗑 لغو شد"
+                screen, buttons = self._menu_screen("contacts", cfg)
+            else:
+                action = data.rsplit(":", 1)[-1]
+                if action == "cancel_yes":
+                    result = self.store.cancel_chat(chat_id)
+                    notice = "⛔ لغو شد"
+                    screen = (f"⛔ {result['cancelled']} درخواست لغو شد.\n"
+                              "دیگه جواب داده نمی‌شن.")
+                    buttons = [[self._btn("🏠 منوی اصلی", "pishi:ui:main")]]
+                elif action == "post_new":
+                    if not self.store.list_channels():
+                        screen, buttons = self._menu_screen("channels", cfg)
+                    else:
+                        self._awaiting_post_until = time.time() + 300
+                        notice = "✍️"
+                        screen = ("✍️ متن پست رو بفرست تا توی کانال "
+                                  "منتشرش کنم.\n(تا ۵ دقیقه منتظرم)")
+                        buttons = [[self._btn("↩️ انصراف", "pishi:ui:channels")]]
+                else:
+                    screen, buttons = self._menu_screen(action, cfg)
+            try:
+                self.client.answer_callback_query(callback.get("id"), notice)
+            except Exception:
+                pass
+            if message_id is not None:
+                self.client.edit_message_text(
+                    screen, chat_id=chat_id, message_id=message_id,
+                    buttons=buttons)
+            else:
+                self.client.send_message(chat_id, screen, buttons=buttons)
+        except Exception as exc:
+            log.warning("ui callback failed: %s", exc)
+
     def _handle_instant_command(self, command: str, record: dict,
                                 cfg: Config | None = None,
                                 arg: str = "") -> None:
         chat_id = record.get("chat_id")
         try:
+            _, main_buttons = self._menu_screen("main", cfg)
             if command == "/start":
-                text = OWNER_WELCOME_TEXT
-            elif command == "/help":
-                text = HELP_TEXT
-            elif command == "/status":
-                summary = self.store.summary()
-                beat = self.store.read_heartbeat() or {}
-                age = (time.time() - beat["ts"]) if beat.get("ts") else None
-                counts = ", ".join(f"{k}={v}" for k, v in
-                                   sorted(summary["counts"].items())) or "empty"
-                contacts = self.store.contacts_summary()
-                contact_line = ", ".join(
-                    f"{k}={v}" for k, v in sorted(contacts.items())) or "none"
-                age_line = (f"Heartbeat age: {age:.0f}s\n"
-                            if age is not None else "")
-                text = (f"Bridge status\n"
-                        f"Queue: {counts}\n"
-                        f"Contacts: {contact_line}\n"
-                        f"Dropped: {summary['dropped_count']}\n"
-                        f"Listener uptime: "
-                        f"{int(time.time() - self.started_at)}s\n"
-                        f"{age_line}"
-                        f"Owners: {len(cfg.owner_ids) if cfg else '?'}")
-            elif command == "/cancel":
+                # Bilingual greeting only (no command list); menu buttons
+                # ride along so the owner can tap instead of typing.
+                self.client.send_message(chat_id, OWNER_WELCOME_TEXT,
+                                         buttons=main_buttons)
+                return
+            if command == "/help":
+                self.client.send_message(chat_id, HELP_TEXT,
+                                         buttons=main_buttons)
+                return
+            if command == "/status":
+                text, buttons = self._menu_screen("status", cfg)
+                self.client.send_message(chat_id, text, buttons=buttons)
+                return
+            if command == "/cancel":
                 result = self.store.cancel_chat(chat_id)
-                text = (f"Cancelled {result['cancelled']} queued/claimed "
-                        f"request(s) in this chat. They will not be answered.")
-            elif command == "/contacts":
-                text = self._contacts_text()
-            elif command in ("/approve", "/decline", "/revoke"):
+                self.client.send_message(
+                    chat_id,
+                    f"Cancelled {result['cancelled']} queued/claimed "
+                    "request(s) in this chat. They will not be answered.",
+                    buttons=main_buttons)
+                return
+            if command == "/contacts":
+                _, buttons = self._menu_screen("contacts", cfg)
+                self.client.send_message(chat_id, self._contacts_text(),
+                                         buttons=buttons)
+                return
+            if command == "/channels":
+                _, buttons = self._menu_screen("channels", cfg)
+                self.client.send_message(chat_id, self._channels_text(),
+                                         buttons=buttons)
+                return
+            if command in ("/approve", "/decline", "/revoke"):
                 text = self._contact_command(command, arg, cfg)
-            elif command == "/channels":
-                text = self._channels_text()
             elif command == "/post":
                 text = self._post_command(arg)
             else:  # pragma: no cover
                 return
-            self.client.send_message(chat_id, text,
-                                     reply_to_message_id=record.get("message_id"))
+            self.client.send_message(
+                chat_id, text,
+                reply_to_message_id=record.get("message_id"),
+                buttons=main_buttons)
         except tg.RateLimitError as exc:
             log.warning("instant command reply stopped by 429 (retry_after=%ss)",
                         exc.retry_after)
         except Exception as exc:
             log.warning("instant command %s failed: %s", command, exc)
+
+    # -- quick actions / reminders / limits ---------------------------
+    QUICK_PROMPTS = {
+        "news": "📰 خلاصهٔ مهم‌ترین خبرهای امروز رو کوتاه و فارسی بگو.",
+        "weather": "🌤️ هوای امروز و فردا رو بگو؛ اگه شهرم رو نمی‌دونی بپرس.",
+        "idea": "💡 یه ایدهٔ جالب و کاربردی برای امروزم بده.",
+        "plan": "🗓️ کمکم کن امروزم رو برنامه‌ریزی کنم؛ اول بپرس چه کارهایی دارم.",
+    }
+
+    def _quick_record(self, callback, cfg, update_id):
+        sender = callback.get("from") or {}
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        key = str(callback.get("data") or "").rsplit(":", 1)[-1]
+        if (sender.get("id") not in cfg.owner_ids or sender.get("is_bot")
+                or chat.get("type") != "private"
+                or key not in self.QUICK_PROMPTS):
+            return None
+        return {
+            "update_id": update_id, "message_id": message.get("message_id"),
+            "chat_id": chat.get("id"), "chat_type": "private",
+            "from_id": sender.get("id"), "from_is_bot": False,
+            "text": self.QUICK_PROMPTS[key], "reason": "owner_private",
+            "is_owner": True, "quick_action": key,
+        }
+
+    def _reminders_path(self):
+        return self.store.dir / "reminders.json"
+
+    def _load_reminders(self):
+        try:
+            import json as _json
+            items = _json.loads(self._reminders_path().read_text(
+                encoding="utf-8"))
+            return sorted(items, key=lambda i: i.get("due_at", 0))
+        except Exception:
+            return []
+
+    def _save_reminders(self, items):
+        import json as _json
+        path = self._reminders_path()
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(_json.dumps(items, ensure_ascii=False),
+                       encoding="utf-8")
+        tmp.replace(path)
+
+    def _add_reminder(self, text, chat_id=None):
+        import re as _re
+        fa = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
+        norm = text.translate(fa)
+        due, label = None, text
+        m = _re.search(r"(\d+)\s*(دقیقه|ساعت)\s*(دیگه|دیگر)?", norm)
+        clock = _re.search(r"ساعت\s*(\d{1,2})[:：](\d{2})", norm)
+        if m:
+            amount = int(m.group(1))
+            due = time.time() + amount * (60 if m.group(2) == "دقیقه" else 3600)
+            label = norm[m.end():].strip(" :،") or text
+        elif clock:
+            now = time.localtime()
+            target = time.mktime((now.tm_year, now.tm_mon, now.tm_mday,
+                                  int(clock.group(1)), int(clock.group(2)),
+                                  0, 0, 0, -1))
+            if target <= time.time():
+                target += 86400
+            due = target
+            label = norm[clock.end():].strip(" :،") or text
+        if due is None:
+            return ("⏰ زمان رو نفهمیدم. مثل «۱۰ دقیقه دیگه …» یا "
+                    "«ساعت ۱۸:۳۰ …» بفرست.")
+        items = self._load_reminders()
+        items.append({"id": int(time.time() * 1000), "due_at": due,
+                      "text": label, "chat_id": chat_id})
+        self._save_reminders(items)
+        when = time.strftime("%m/%d %H:%M", time.localtime(due))
+        return f"⏰ ثبت شد: {when} — {label}"
+
+    def _reminder_loop(self):
+        while not self.stop_event.is_set():
+            try:
+                items = self._load_reminders()
+                due = [i for i in items if i.get("due_at", 0) <= time.time()]
+                if due:
+                    cfg = self.config_loader()
+                    for item in due:
+                        target = item.get("chat_id") or (
+                            cfg.owner_ids[0] if cfg.owner_ids else None)
+                        if target:
+                            self.client.send_message(
+                                target, f"⏰ یادآوری: {item['text']}")
+                    self._save_reminders(
+                        [i for i in items if i not in due])
+            except Exception as exc:
+                log.warning("reminder loop failed: %s", exc)
+            self.stop_event.wait(20)
+
+    def _chat_limit_block(self, record, cfg):
+        uid = record.get("from_id")
+        limit = (cfg.chat_limits or {}).get(str(uid), {})
+        expires = limit.get("expires_at")
+        if expires and time.time() > float(expires):
+            cfg.set_chat_contact(uid, False)
+            try:
+                self.client.send_message(
+                    record.get("chat_id"),
+                    "🐱 دسترسی گفتگوت تموم شده. اگه لازمش داری به "
+                    "مالک بگو دوباره فعالش کنه.")
+            except Exception:
+                pass
+            return "chat_access_expired"
+        cap = limit.get("daily_cap", 50)
+        if cap:
+            import json as _json
+            path = self.store.dir / "chat_usage.json"
+            today = time.strftime("%Y-%m-%d")
+            try:
+                usage = _json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                usage = {}
+            if usage.get("date") != today:
+                usage = {"date": today, "counts": {}}
+            count = usage["counts"].get(str(uid), 0)
+            if count >= int(cap):
+                if not usage.get(f"notified-{uid}"):
+                    usage[f"notified-{uid}"] = True
+                    try:
+                        self.client.send_message(
+                            record.get("chat_id"),
+                            "🐱 سقف پیام امروزت تموم شده؛ فردا دوباره "
+                            "می‌تونیم صحبت کنیم.")
+                    except Exception:
+                        pass
+                path.write_text(_json.dumps(usage), encoding="utf-8")
+                return "chat_daily_cap"
+            usage["counts"][str(uid)] = count + 1
+            path.write_text(_json.dumps(usage), encoding="utf-8")
+        return None
 
     def _handle_inline_query(self, inline: dict, cfg: Config) -> None:
         sender = inline.get("from") or {}
@@ -715,12 +1307,21 @@ class Listener:
             return
         if record.get("is_callback") and record.get("callback_query_id"):
             try:
-                self.client.answer_callback_query(record["callback_query_id"])
+                self.client.answer_callback_query(
+                    record["callback_query_id"], "ثبت شد ✓")
             except Exception as exc:
                 log.warning("answerCallbackQuery failed: %s", exc)
+            if message_id is not None:
+                try:
+                    self.client.edit_message_reply_markup(
+                        chat_id, message_id, [])
+                except Exception as exc:
+                    log.warning("editMessageReplyMarkup failed: %s", exc)
             if self.typing is not None:
                 self.typing.start(chat_id, record["update_id"],
                                   record.get("message_thread_id"))
+            if self.status is not None and record.get("reason") == "owner_callback":
+                self.status.start(chat_id, record["update_id"], decision=True)
             return
         if message_id is None:
             return
@@ -737,6 +1338,9 @@ class Listener:
                 and record.get("reason") != "approved_contact":
             self.typing.start(chat_id, record["update_id"],
                               record.get("message_thread_id"))
+        if self.status is not None and record.get("reason") in (
+                "owner_private", "contact_chat"):
+            self.status.start(chat_id, record["update_id"])
 
     # -- main loop ---------------------------------------------------------
     def heartbeat(self) -> None:
@@ -785,10 +1389,43 @@ class Listener:
         self.heartbeat()
         return counters
 
+    def drop_backlog(self) -> int:
+        """Drop everything queued before this start (owner's choice):
+        drain Telegram's pending updates without answering, and cancel
+        any locally pending/claimed records."""
+        dropped = 0
+        try:
+            while True:
+                updates = self.client.get_updates(
+                    offset=self.store.offset(), timeout=0, limit=100,
+                    allowed_updates=["message", "callback_query",
+                                     "channel_post", "inline_query",
+                                     "chosen_inline_result",
+                                     "guest_message"])
+                if not updates:
+                    break
+                for update in updates:
+                    uid = update.get("update_id")
+                    if uid is not None:
+                        self.store.ingest(uid, None,
+                                          drop_reason="backlog_dropped")
+                        dropped += 1
+                if len(updates) < 100:
+                    break
+        except Exception as exc:
+            log.warning("backlog drain failed: %s", exc)
+        dropped += self.store.drop_pending()
+        if dropped:
+            log.info("dropped %s backlog item(s) on start", dropped)
+        return dropped
+
     def run(self) -> int:
         backoff = 2.0
+        self.drop_backlog()
         self.heartbeat()
         self.start_heartbeat_thread(interval=15.0)
+        threading.Thread(target=self._reminder_loop, name="reminders",
+                         daemon=True).start()
         log.info("listener started (pid=%s, offset=%s)",
                  os.getpid(), self.store.offset())
         while not self.stop_event.is_set():
@@ -871,7 +1508,10 @@ def main(argv: list[str] | None = None) -> int:
     client = tg.TelegramClient()
     typing = TypingKeeper(client, store, interval=cfg.typing_interval,
                           max_seconds=cfg.typing_max_seconds)
-    listener = Listener(client, store, load_config, typing=typing)
+    status = StatusKeeper(client, store,
+                          max_seconds=cfg.typing_max_seconds)
+    listener = Listener(client, store, load_config, typing=typing,
+                        status=status)
 
     def _handle_signal(signum, _frame):
         log.info("signal %s received", signum)

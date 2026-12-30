@@ -63,6 +63,14 @@ class Config:
             int(x) for x in data.get("approved_contact_ids", [])]
         self.music_channel_ids = [
             int(x) for x in data.get("music_channel_ids", [])]
+        self.chat_contact_ids = [
+            int(x) for x in data.get("chat_contact_ids", [])]
+        self.chat_limits = {
+            str(k): dict(v) for k, v in (data.get("chat_limits") or {}).items()
+            if isinstance(v, dict)}
+        self.voice_reply = bool(data.get("voice_reply", False))
+        _engine = str(data.get("voice_engine_fa") or "pocket").lower()
+        self.voice_engine_fa = _engine if _engine in ("pocket", "gemini") else "pocket"
         self.bot_username = (data.get("bot_username") or "").lstrip("@")
         self.bot_id = data.get("bot_id")
         self.bot_name_keywords = [str(k) for k in data.get("bot_name_keywords", [])]
@@ -89,9 +97,13 @@ class Config:
 
     def public_dict(self) -> dict:
         return {
-            "owner_ids": self.owner_ids,
+            "owner_count": len(self.owner_ids),
             "group_ids": self.group_ids,
             "approved_contact_ids": self.approved_contact_ids,
+            "chat_contact_ids": self.chat_contact_ids,
+            "chat_limits": self.chat_limits,
+            "voice_reply": self.voice_reply,
+            "voice_engine_fa": self.voice_engine_fa,
             "music_channel_ids": self.music_channel_ids,
             "bot_username": self.bot_username,
             "bot_id": self.bot_id,
@@ -174,6 +186,79 @@ class Config:
                 "already": already == approved,
                 "approved_contact_ids": ids}
 
+    def set_chat_contact(self, user_id: int, enabled: bool) -> dict:
+        """Grant/remove direct chat access with Assistant for a contact.
+
+        Chat contacts talk to Assistant directly (ordinary answers, never
+        owner authority). Enabling also approves the contact.
+        """
+        user_id = int(user_id)
+        if user_id <= 0:
+            raise ValueError("user_id must be a positive Telegram user ID")
+        data = dict(self._raw)
+        ids = [int(x) for x in data.get("chat_contact_ids", [])]
+        already = user_id in ids
+        if enabled and not already:
+            ids.append(user_id)
+        if not enabled and already:
+            ids.remove(user_id)
+        data["chat_contact_ids"] = ids
+        if enabled:
+            approved = [int(x) for x in data.get("approved_contact_ids", [])]
+            if user_id not in approved:
+                approved.append(user_id)
+            data["approved_contact_ids"] = approved
+            self.approved_contact_ids = approved
+        if already != enabled or enabled:
+            self._persist(data)
+        self.chat_contact_ids = ids
+        return {"ok": True, "user_id": user_id, "chat_access": enabled,
+                "chat_contact_ids": ids}
+
+    def set_chat_limit(self, user_id: int, **fields) -> dict:
+        data = dict(self._raw)
+        limits = {str(k): dict(v)
+                  for k, v in (data.get("chat_limits") or {}).items()}
+        entry = limits.get(str(int(user_id)), {})
+        entry.update(fields)
+        limits[str(int(user_id))] = entry
+        data["chat_limits"] = limits
+        self._persist(data)
+        self.chat_limits = limits
+        return entry
+
+    def set_music_channel(self, chat_id: int, enabled: bool) -> list:
+        data = dict(self._raw)
+        ids = [int(x) for x in data.get("music_channel_ids", [])]
+        if enabled and int(chat_id) not in ids:
+            ids.append(int(chat_id))
+        if not enabled:
+            ids = [x for x in ids if x != int(chat_id)]
+        data["music_channel_ids"] = ids
+        self._persist(data)
+        self.music_channel_ids = ids
+        return ids
+
+    def set_voice_reply(self, enabled: bool) -> bool:
+        data = dict(self._raw)
+        data["voice_reply"] = bool(enabled)
+        self._persist(data)
+        self.voice_reply = bool(enabled)
+        return self.voice_reply
+
+    def set_voice_engine_fa(self, engine: str) -> str:
+        """Persist the Persian voice engine: "gemini" (cloud) or
+        "pocket" (local). Gemini is only ever used for owner-private
+        voice replies; pocket remains the automatic fallback."""
+        engine = str(engine).lower()
+        if engine not in ("pocket", "gemini"):
+            raise ValueError("voice_engine_fa must be pocket or gemini")
+        data = dict(self._raw)
+        data["voice_engine_fa"] = engine
+        self._persist(data)
+        self.voice_engine_fa = engine
+        return self.voice_engine_fa
+
 
 # --------------------------------------------------------------------------
 # Update normalisation
@@ -250,6 +335,11 @@ def normalize_update(update: dict, *, received_at: float | None = None) -> dict 
             "is_callback": True,
             "callback_query_id": callback.get("id"),
             "callback_data": data,
+            "decision_id": data.split(":", 2)[1]
+            if len(data.split(":", 2)) == 3 and data.startswith("pishi:") else None,
+            "decision_value": data.split(":", 2)[2]
+            if len(data.split(":", 2)) == 3 and data.startswith("pishi:") else None,
+            "decision_message_text": message.get("text"),
         }
     message = update.get("message")
     if not isinstance(message, dict):
@@ -479,9 +569,10 @@ def relevance(record: dict, cfg: Config, *, pairing_active: bool = False,
         if not cfg.owner_ids or not from_id:
             return "drop", "private_not_owner"
         if record.get("is_callback"):
-            # Button clicks cannot be forwarded and strangers get no buttons.
             return "drop", "private_callback_not_owner"
         status = (contact or {}).get("status")
+        if from_id in cfg.chat_contact_ids:
+            return "queue", "contact_chat"
         if from_id in cfg.approved_contact_ids or status == "approved":
             return "queue", "approved_contact"
         if status == "pending":
@@ -661,6 +752,21 @@ class QueueStore:
             self._save_state(state)
             return {"duplicate": False, "queued": queued,
                     "offset": state["offset"]}
+
+    def drop_pending(self) -> int:
+        """Cancel every pending/claimed record (backlog drop on restart)."""
+        with self._locked():
+            state = self._load_state()
+            dropped = 0
+            for info in state["statuses"].values():
+                if info.get("status") in ("pending", "claimed"):
+                    info.update({"status": "cancelled", "tombstone": True,
+                                 "cancelled_at": time.time()})
+                    info.pop("claim_token", None)
+                    dropped += 1
+            if dropped:
+                self._save_state(state)
+            return dropped
 
     def is_seen(self, update_id: int) -> bool:
         """Read-only dedupe check (does not advance the offset)."""

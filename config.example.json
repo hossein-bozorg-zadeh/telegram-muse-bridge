@@ -1,15 +1,23 @@
 {
   "bot_id": null,
-  "bot_name_keywords": ["Assistant"],
+  "bot_name_keywords": [
+    "Assistant"
+  ],
   "bot_username": "your_bot_username",
   "claim_lease_seconds": 600,
   "group_ids": [],
   "max_attempts": 5,
-  "owner_ids": [111111111],
+  "owner_ids": [
+    111111111
+  ],
   "poll_timeout": 50,
   "state_dir": "./state",
   "typing_interval_seconds": 4,
   "typing_max_seconds": 600,
   "approved_contact_ids": [],
-  "music_channel_ids": []
+  "music_channel_ids": [],
+  "chat_contact_ids": [],
+  "chat_limits": {},
+  "voice_reply": false,
+  "voice_engine_fa": "pocket"
 }

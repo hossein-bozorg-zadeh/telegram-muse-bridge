@@ -38,7 +38,7 @@ dependencies for the bridge itself.
   tap comes back as your answer.
 - **Voice replies on request** (never the default): text plus a voice
   note (OGG/Opus). English via any TTS command you plug in; Persian via
-  a local pocket-tts-farsi-v2 install (see
+  a local pocket-tts-farsi-v2 install or optional Gemini TTS (see
   [Voice replies](#voice-replies-optional)).
 - **Reminders**: ask in Telegram ("remind me tomorrow at 9") and the
   assistant schedules it in its own runtime and sends the reminder
@@ -338,6 +338,7 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
 | `chat_contact_ids` | Contacts granted direct chat access (ordinary answers only) |
 | `chat_limits` | Per-contact `{daily_cap, expires_at}` for chat access |
 | `voice_reply` | Menu toggle: owner-private replies also get a voice note (default `false`) |
+| `voice_engine_fa` | Persian voice engine: `pocket` (local, default) or `gemini` (cloud, owner-private only) |
 | `state_dir` | Queue/state/heartbeat directory (default `./state`) |
 | `poll_timeout` | Long-poll timeout in seconds (default 50) |
 | `claim_lease_seconds` | How long a claim lasts before reclaim (default 600) |
@@ -366,6 +367,19 @@ Voice is on request only, never the default reply mode.
   G2P's `_PRON_FIX` table (diacritics are ignored by the G2P), e.g.
   Amol = `?Amol` — bare final L, no ezafe. Add corrections there as
   you find them.
+- **Gemini TTS (optional, cloud)**: set `voice_engine_fa: "gemini"`
+  (or the quick-actions menu toggle 🗣️) to make Google Gemini TTS the
+  primary Persian voice, with automatic fallback to local pocket on
+  quota/timeout/API error — noted in the reply, never silent. You
+  supply your own Gemini API key (Google AI Studio) and a helper
+  script at `$GEMINI_TTS_HELPER` (default `~/gemini_tts.py`) accepting
+  `speak --text <chunk> --out <file.ogg> --voice <name>` and writing
+  OGG/Opus; the key stays in your helper's credential store, never in
+  this repo. Voice via `$GEMINI_TTS_VOICE` (default `Kore`). Expect
+  slow generation (~60 s observed; ack-first ordering covers it) and
+  free-tier quota limits. **Privacy:** only owner-private, explicitly
+  requested voice text is sent to Google — contact/guest/group text
+  always stays on the local engine.
 - **Piper fallback**: if pocket TTS is not installed, Persian replies
   fall back to offline Piper (`voice_reply.py`, `fa_IR-amir-medium`
   model via `$PIPER_MODEL` or `./voice/`, requires the `piper`
@@ -380,7 +394,7 @@ Voice is on request only, never the default reply mode.
 
 ## Tests
 
-Offline, no network, no token — 136 tests:
+Offline, no network, no token — 140 tests:
 
 ```bash
 python3 -m unittest discover -s tests

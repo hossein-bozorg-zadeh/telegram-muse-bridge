@@ -144,6 +144,16 @@ _POCKET_SEED = os.environ.get("POCKET_TTS_SEED", "42")
 _POCKET_VOICE = os.environ.get("POCKET_TTS_VOICE", "female_narration.wav")
 _POCKET_CHUNK_CHARS = 240
 _POCKET_MAX_CHARS = 1200
+# Optional Gemini TTS (cloud) for Persian voice: helper script speaking
+# `speak --text <chunk> --out <file.ogg> --voice <name>`; the API key
+# lives in the helper's own credential store, never here. Voice Kore
+# (chosen 2026-12-30). Slow (~60 s observed); ack-first ordering covers
+# it. Privacy: only owner-private, explicitly requested voice text is
+# sent to Google — never contact/guest/group content (allow_cloud).
+_GEMINI_TTS_HELPER = Path(os.environ.get(
+    "GEMINI_TTS_HELPER", Path.home() / "gemini_tts.py"))
+_GEMINI_TTS_VOICE = os.environ.get("GEMINI_TTS_VOICE", "Kore")
+_GEMINI_TIMEOUT = 180
 
 
 def _prepare_persian_tts_text(text: str) -> str:
@@ -242,8 +252,51 @@ def _generate_persian_voice_file(spoken: str, *, runner, out_dir: Path,
     return ogg
 
 
+def _generate_gemini_voice_file(spoken: str, *, runner, out_dir: Path,
+                                stamp: int) -> Path:
+    """Persian voice via the Gemini TTS helper (Kore), chunked like
+    pocket. Raises on any helper/API failure so the caller can fall
+    back to local pocket."""
+    text = _prepare_persian_tts_text(spoken)
+    if not text:
+        raise ValueError("nothing to speak")
+    if runner is None and not _GEMINI_TTS_HELPER.is_file():
+        raise RuntimeError(f"Gemini TTS helper not found at {_GEMINI_TTS_HELPER}")
+    oggs = []
+    for index, chunk in enumerate(_chunk_persian_text(text)):
+        ogg = out_dir / f"reply-{stamp}-gem{index}.ogg"
+        proc = _run(runner, [sys.executable, str(_GEMINI_TTS_HELPER),
+                             "speak", "--text", chunk, "--out", str(ogg),
+                             "--voice", _GEMINI_TTS_VOICE],
+                    timeout=_GEMINI_TIMEOUT)
+        if getattr(proc, "returncode", 1) != 0 or not ogg.is_file():
+            detail = ((getattr(proc, "stdout", "") or "")
+                      + (getattr(proc, "stderr", "") or ""))[:300]
+            raise RuntimeError(f"Gemini TTS failed: {detail}")
+        oggs.append(ogg)
+    out = out_dir / f"reply-{stamp}.ogg"
+    if len(oggs) == 1:
+        oggs[0].replace(out)
+        return out
+    listing = out_dir / f"reply-{stamp}-gem.txt"
+    listing.write_text("".join(f"file '{o.name}'\n" for o in oggs),
+                       encoding="utf-8")
+    proc = _run(runner, ["ffmpeg", "-y", "-f", "concat", "-safe", "0",
+                         "-i", str(listing), "-c:a", "libopus",
+                         "-b:a", "32k", str(out)])
+    listing.unlink(missing_ok=True)
+    if getattr(proc, "returncode", 1) != 0 or not out.is_file():
+        raise RuntimeError("ffmpeg concat of Gemini chunks failed")
+    for ogg in oggs:
+        ogg.unlink(missing_ok=True)
+        ogg.with_suffix(".wav").unlink(missing_ok=True)
+    return out
+
+
 def generate_voice_file(text: str, *, runner=None,
-                        out_dir: Path | None = None) -> Path:
+                        out_dir: Path | None = None,
+                        engine_fa: str = "pocket", allow_cloud: bool = False,
+                        meta: dict | None = None) -> Path:
     """Synthesize reply text to an OGG/Opus voice file.
 
     Persian-dominant text routes to local pocket TTS; everything else
@@ -259,8 +312,42 @@ def generate_voice_file(text: str, *, runner=None,
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = int(time.time() * 1000)
     if _is_persian_dominant(spoken):
-        return _generate_persian_voice_file(
-            spoken, runner=runner, out_dir=out_dir, stamp=stamp)
+        fallback_from = None
+        if engine_fa == "gemini" and allow_cloud:
+            try:
+                path = _generate_gemini_voice_file(
+                    spoken, runner=runner, out_dir=out_dir, stamp=stamp)
+                if meta is not None:
+                    meta.update(engine="gemini", voice=_GEMINI_TTS_VOICE)
+                return path
+            except Exception as exc:
+                # Quota/timeout/API error: fall back to local pocket,
+                # and let the caller note it — never silent.
+                fallback_from = f"gemini: {exc}"[:300]
+        try:
+            path = _generate_persian_voice_file(
+                spoken, runner=runner, out_dir=out_dir, stamp=stamp)
+            if meta is not None:
+                meta.update(engine="pocket")
+                if fallback_from:
+                    meta["fallback_from"] = fallback_from
+            return path
+        except Exception:
+            if runner is not None:
+                raise
+            # Piper (voice_reply.py) is an optional offline fallback,
+            # used only if its model is installed.
+            import voice_reply
+            if not voice_reply.piper_available():
+                raise
+            path = voice_reply.synthesize_persian(
+                _prepare_persian_tts_text(spoken),
+                out_dir / f"reply-{stamp}.ogg")
+            if meta is not None:
+                meta.update(engine="piper")
+                if fallback_from:
+                    meta["fallback_from"] = fallback_from
+            return path
     mp3 = out_dir / f"reply-{stamp}.mp3"
     argv = [_TTS_CMD, "speak", "--output", str(mp3), "--speed", "105",
             "--text-stdin"]
@@ -312,7 +399,7 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
              message_thread_id: int | None = None, text: str,
              client=None, log_path: Path | None = None,
              parse_mode: str | None = None, voice: bool = False,
-             voice_runner=None) -> dict:
+             voice_runner=None, buttons: list | None = None) -> dict:
     """Send a reply and mark handled, with cancel/duplicate guards.
 
     Refuses (without sending) if the record was cancelled/tombstoned by
@@ -320,6 +407,10 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     state immediately before send is the duplicate guard.
     """
     record = store.get_record(update_id)
+    if (not voice and getattr(cfg, "voice_reply", False) and record
+            and record.get("chat_type") == "private"
+            and record.get("from_id") in cfg.owner_ids):
+        voice = True
     info = store.status_info(update_id)
     if info is None:
         return {"ok": False, "error": "unknown update_id", "sent": False}
@@ -333,6 +424,31 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     if status != "claimed" or info.get("claim_token") != token:
         return {"ok": False, "error": "not claimed with this token",
                 "sent": False, "status": status}
+    if record and record.get("reason") in ("group_discovery",
+                                           "approved_contact",
+                                           "contact_request",
+                                           "contact_pending"):
+        return {"ok": False, "sent": False, "status": status,
+                "error": "contact/discovery record: forward or report, do not reply there"}
+    if record and record.get("kind") not in ("guest_question",
+                                             "inline_question"):
+        owner_private = (record.get("chat_type") == "private"
+                         and record.get("from_id") in cfg.owner_ids)
+        allowed_group = (record.get("chat_type") in ("group", "supergroup")
+                         and record.get("chat_id") in cfg.group_ids)
+        contact_chat = (record.get("reason") == "contact_chat"
+                        and record.get("chat_type") == "private"
+                        and record.get("from_id") in cfg.chat_contact_ids)
+        if not (owner_private or allowed_group or contact_chat):
+            return {"ok": False, "sent": False, "status": status,
+                    "error": "owner private, allowlisted group or chat contact only"}
+        if buttons and not owner_private:
+            return {"ok": False, "sent": False, "status": status,
+                    "error": "decision buttons are owner-private only"}
+    if buttons and record and record.get("kind") in ("guest_question",
+                                                     "inline_question"):
+        return {"ok": False, "sent": False, "status": status,
+                "error": "decision buttons are owner-private only"}
     if record and record.get("kind") == "guest_question":
         # Guest Chat Mode: answer in a chat the bot is not a member of
         # via answerGuestQuery. No sendMessage, no voice.
@@ -403,8 +519,16 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
             log_path or conversation_log_path(cfg), record, text, None)
         return {"ok": bool(handled.get("ok")), "edited": True,
                 "handled": handled, "conversation_logged": logged}
+    if chat_id is None and record:
+        chat_id = record.get("chat_id")
+    if message_id is None and record and not record.get("is_callback"):
+        message_id = record.get("message_id")
     if chat_id is None:
         return {"ok": False, "error": "chat_id required", "sent": False}
+    if record and record.get("chat_id") is not None \
+            and chat_id != record.get("chat_id"):
+        return {"ok": False, "sent": False, "status": status,
+                "error": "reply chat must match the triggering chat"}
     if message_thread_id is None and record:
         message_thread_id = record.get("message_thread_id")
     client = client or _load_tg_client()
@@ -423,18 +547,28 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
                 chat_id, "دارم ویسش رو آماده می‌کنم… 🎙️",
                 reply_to_message_id=message_id,
                 message_thread_id=message_thread_id)
+        voice_meta: dict = {}
+        # Cloud TTS (Gemini) only for the owner's own private chat:
+        # contact/guest/group text never leaves the machine.
+        owner_private = bool(record and record.get("chat_type") == "private"
+                             and record.get("from_id") in cfg.owner_ids)
         try:
-            voice_path = generate_voice_file(text, runner=voice_runner)
+            voice_path = generate_voice_file(
+                text, runner=voice_runner,
+                engine_fa=getattr(cfg, "voice_engine_fa", "pocket"),
+                allow_cloud=owner_private, meta=voice_meta)
             voice_sent = client.send_voice(
                 chat_id, voice_path, reply_to_message_id=message_id,
                 message_thread_id=message_thread_id)
             voice_result = {"ok": True, "path": str(voice_path),
-                            "message_id": voice_sent.get("message_id")}
+                            "message_id": voice_sent.get("message_id"),
+                            **voice_meta}
         except Exception as exc:
             voice_result = {"ok": False, "error": str(exc)[:300]}
         sent = client.send_message(
             chat_id, text, reply_to_message_id=message_id,
-            message_thread_id=message_thread_id, parse_mode=parse_mode)
+            message_thread_id=message_thread_id, parse_mode=parse_mode,
+            buttons=buttons)
         if not voice_result["ok"]:
             client.send_message(
                 chat_id,
@@ -442,10 +576,16 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
                 "Voice generation failed, so I sent the text instead 🐱",
                 reply_to_message_id=message_id,
                 message_thread_id=message_thread_id)
+        elif voice_result.get("fallback_from"):
+            client.send_message(
+                chat_id, "جمنای جواب نداد، ویس رو آفلاین ساختم 🐱",
+                reply_to_message_id=message_id,
+                message_thread_id=message_thread_id)
     else:
         sent = client.send_message(
             chat_id, text, reply_to_message_id=message_id,
-            message_thread_id=message_thread_id, parse_mode=parse_mode)
+            message_thread_id=message_thread_id, parse_mode=parse_mode,
+            buttons=buttons)
     handled = store.mark_handled(update_id, token)
     logged = append_conversation_log(
         log_path or conversation_log_path(cfg), record, text, chat_id)
@@ -518,6 +658,12 @@ def main(argv: list[str] | None = None) -> int:
                    help="forum topic; defaults to the record's thread")
     p.add_argument("--parse-mode", choices=["HTML", "MarkdownV2"],
                    help="formatted reply; plain-text fallback on parse error")
+    p.add_argument("--button", action="append", default=[],
+                   help='decision button as "label=value" (repeatable, '
+                        'owner-private replies only)')
+    p.add_argument("--decision-id",
+                   help="decision slug for --button callbacks; "
+                        "defaults to d<update_id>")
     p.add_argument("--voice", action="store_true",
                    help="also send a spoken voice note (English via TTS_CMD; "
                         "Persian via local pocket TTS). Only when Owner asks.")
@@ -569,8 +715,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "status":
         result = {**store.summary(), "pairing": store.pairing_status(),
+                  "scope": "owner_private+contacts+groups+inline+guest+channels",
                   "channels": store.list_channels(),
-                  "contacts": store.contacts_summary()}
+                  "contacts": store.contacts_summary(),
+                  "chat_contact_count": len(cfg.chat_contact_ids)}
     elif args.command == "show-config":
         result = cfg.public_dict()
     elif args.command == "heartbeat":
@@ -603,6 +751,8 @@ def main(argv: list[str] | None = None) -> int:
                     "caption", "media", "contact_overflow",
                     "needs_download", "needs_transcription", "is_owner",
                     "reason", "is_callback", "callback_data",
+                    "decision_id", "decision_value",
+                    "decision_message_text",
                     "kind", "query", "inline_message_id", "result_id",
                     "guest_query_id",
                     "recent_same_query", "duplicate_update_id")
@@ -616,14 +766,27 @@ def main(argv: list[str] | None = None) -> int:
             result = {"claim_token": result["claim_token"],
                       "records": slim_records}
     elif args.command == "reply":
-        # Fast lane: one process sends the reply and marks handled, so the
-        # agent turn needs one tool call instead of two.
+        rows = []
+        decision_id = args.decision_id or f"d{args.update_id}"
+        if not all(ch.isascii() and (ch.isalnum() or ch in "-_")
+                   for ch in decision_id):
+            parser.error("--decision-id must be an ASCII slug")
+        for spec in args.button:
+            label, sep, value = spec.rpartition("=")
+            label, value = label.strip(), value.strip()
+            if not sep or not label or not value or not all(
+                    ch.isascii() and (ch.isalnum() or ch in "-_")
+                    for ch in value):
+                parser.error('each --button must be "label=ascii_slug"')
+            rows.append([{"text": label,
+                          "callback_data": f"pishi:{decision_id}:{value}"}])
         result = do_reply(store, cfg, update_id=args.update_id,
                           token=args.token, chat_id=args.chat_id,
                           message_id=args.message_id,
                           message_thread_id=args.message_thread_id,
                           text=sys.stdin.read(),
-                          parse_mode=args.parse_mode, voice=args.voice)
+                          parse_mode=args.parse_mode, voice=args.voice,
+                          buttons=rows or None)
     elif args.command == "forward":
         result = do_forward(store, cfg, update_id=args.update_id,
                             token=args.token)
