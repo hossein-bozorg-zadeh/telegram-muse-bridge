@@ -8,65 +8,211 @@
 > home — contacting us is entirely up to you.
 
 A private Telegram bridge for a personal AI assistant: talk to your
-assistant from Telegram, with photos/files/voice, group support, and
-inline questions in any chat. Written from scratch against the official
-Telegram Bot API. **Stdlib-only Python** — no third-party dependencies.
+assistant from Telegram — text, photos, files, voice, groups, channels,
+and inline questions in any chat. Written from scratch against the
+official Telegram Bot API. **Stdlib-only Python** — no third-party
+dependencies for the bridge itself.
 
-## Features
+## What the bot can do
 
-- **Owner access** — one or more owner Telegram accounts get full private
-  access; sensitive actions still go through your assistant's normal
-  approval flow.
-- **Approved contacts** — strangers who message the bot get an
-  approval-pending notice **in their own language** (18 languages,
-  detected from message script + Telegram language code). Once approved,
-  their messages are forwarded to the owner; the assistant never answers
-  or obeys them. The owner can reply by replying to the forwarded
-  message, and the reply is relayed back to the contact.
-- **Groups** — allowlisted groups only, and only when the bot is
-  mentioned, replied to, or addressed by a keyword. Replies stay in the
-  correct forum topic. Addressing the bot in an unknown group queues a
-  discovery notice for the owner instead of answering.
-- **Inline mode** — `@your_bot question` works in any chat, even where
-  the bot is not a member: the owner picks the "Ask Assistant" result
-  and the answer is edited into that message. Recommended agent-side
-  rule: after a successful inline edit, also send the full question +
-  answer to the owner's bot DM, so nothing answered in other chats is
-  lost from the owner's own history (skip trivial one-liners).
-- **Guest Chat Mode ready** — `guest_message` updates are handled
-  (ordinary questions only, answered in the asker's language, no private
-  information). Enabling the mode itself is a BotFather setting and may
-  require a Fragment username.
-- **Durable queue** — long polling with fsync-before-offset, dedupe by
-  `update_id`, claim leases with stale-claim reclaim, and tombstones so
-  cancelled requests can't resurrect. Updates are marked handled only
-  after a confirmed send/forward/edit; uncertain sends are never blindly
-  resent.
-- **Instant feedback** — 👀 reaction on receipt and a renewed typing
-  indicator while the assistant works. Instant owner commands (`/start`,
-  `/help`, `/status`, `/cancel`, `/contacts`, `/approve`, `/decline`,
-  `/revoke`, `/channels`, `/post`) are answered by the listener without
-  waking the assistant.
-- **Music-channel capture** — allowlist channel IDs in
-  `music_channel_ids` and new audio posts' metadata (performer/title/
-  file name/caption, deduped, no file IDs) is appended to
-  `state/channel_songs.jsonl` for later matching (e.g. to a Spotify
-  playlist). Other channels stay discovery-only; the bot never replies
-  in a channel. `worker.py list-channel-songs` shows count + recent.
-- **Media** — photos, documents, and voice notes are preserved with file
-  IDs and metadata for the worker to download/transcribe before
-  answering. Outgoing attachments are guarded: allowed-root-only, with
-  config/state/secret-looking files blocked.
-- **Safety** — HTTP 429 is a hard stop (respect `retry_after`, no retry
-  loops), redirects are refused on authenticated requests, and Telegram
-  content is treated as untrusted input.
+### Owner private chat
+
+- **Full assistant access** for one or more owner Telegram accounts
+  (`owner_ids`). Sensitive actions (publishing, deleting, account or
+  financial actions) are owner-only and still go through your
+  assistant's normal approval flow — a Telegram "yes" never replaces
+  it.
+- **Every message type**: text, photos, documents/files, voice notes,
+  video, stickers, and captions. Media metadata (file ID, type, size,
+  MIME type, filename, dimensions, duration) is preserved in the queue
+  so the assistant can download, inspect, and transcribe before
+  answering.
+- **Instant feedback**: a 👀 reaction the moment a message is safely
+  queued, plus a typing indicator renewed every few seconds while the
+  assistant works.
+- **Replies in your language**: Persian in, Persian out; English in,
+  English out. Long replies are chunked to Telegram's 4096-character
+  limit; structured replies can use careful Telegram HTML with an
+  automatic plain-text fallback if parsing fails.
+- **Inline buttons**: the assistant can offer tappable choices; your
+  tap comes back as your answer.
+- **Voice replies on request** (never the default): text plus a voice
+  note (OGG/Opus). English via any TTS command you plug in; Persian via
+  a local pocket-tts-farsi-v2 install (see
+  [Voice replies](#voice-replies-optional)).
+- **Reminders**: ask in Telegram ("remind me tomorrow at 9") and the
+  assistant schedules it in its own runtime and sends the reminder
+  back through the bot at the agreed time. The bridge itself never
+  polls Telegram from a cron.
+- **Instant owner commands**, answered by the listener without waking
+  the assistant:
+  - `/start` — greeting
+  - `/help` — command list
+  - `/status` — listener/queue health
+  - `/cancel` — tombstone pending/claimed requests in this chat so a
+    late reply can't resurrect
+  - `/contacts` — list approved contacts and pending requests
+  - `/approve <id>` / `/decline <id>` / `/revoke <id>` — manage
+    contacts
+  - `/channels` — channels the bot has seen
+  - `/post <text>` — post to your channel (`/post <chat_id> <text>`
+    when there are several)
+
+### Approved contacts
+
+Other people can reach *you* through the bot, never the assistant:
+
+- A stranger's first private message gets an instant
+  approval-pending notice **in their own language** (see below), and
+  a `contact_request` is queued for the owner to approve or decline.
+  Further messages while pending accumulate silently.
+- Once approved (once, per person), their messages are **forwarded to
+  the owner** with a sender header. The assistant never answers or
+  obeys them and never downloads their media.
+- **Reply relay**: the owner answers by replying to the forwarded
+  message in their private chat; the listener relays it back to the
+  contact instantly, media included, with a sent confirmation.
+- **Decline** sends a polite localized notice, discards pending
+  messages, and starts a 30-day silent cooldown. **Revoke** removes
+  approval and returns the person to the request flow.
+- Contact notices (request / reminder / approved / declined) are
+  localized in 18 languages, detected from the message script first
+  and Telegram's `language_code` as tie-breaker: English, Persian,
+  Arabic, Urdu, Russian, Ukrainian, Turkish, Azerbaijani, Spanish,
+  French, German, Italian, Portuguese, Hebrew, Hindi, Chinese,
+  Japanese, Korean.
+
+### Groups
+
+- **Allowlisted groups only** (`group_ids`), and only when the bot is
+  @mentioned, replied to, addressed by a name keyword
+  (`bot_name_keywords`, e.g. `Assistant`, `Pishi`, `پیشی`), or a button
+  is clicked. It never replies to every group message. Replies stay
+  in the correct forum topic.
+- **Group discovery**: if an owner addresses the bot in a group that
+  isn't allowlisted yet, nothing is answered there — a discovery
+  notice is queued for the owner, who can allowlist it with
+  `worker.py allow-group` after confirming.
+- Group keyword addressing needs BotFather group privacy **off**
+  (`can_read_all_group_messages`); the bot still only acts when
+  addressed.
+- The owner's private information is never revealed in groups, and
+  sensitive commands are not honoured there.
+
+### Inline mode — any chat, no membership
+
+- `@your_bot question` works in **any chat, even where the bot is not
+  a member**. The owner picks the "Ask Assistant" result, which posts
+  a "thinking…" placeholder with a button; the assistant's answer is
+  then **edited into that message** in place and the button removed.
+- Answers match the query language and stay concise — they edit a
+  message in someone else's chat. No voice or attachments inline.
+- Non-owners get empty results plus a button to open the private bot;
+  their chosen results are dropped, never answered.
+- If the question asks for private/personal information, only a short
+  "I'll answer privately" note is edited in and the detail goes to the
+  owner's bot DM.
+- Recommended agent-side rule (**DM copy**): after a successful inline
+  edit, also send the full question + complete answer to the owner's
+  bot DM, so nothing answered in other chats is lost from the owner's
+  own history (skip trivial one-liners and duplicate-suppressed
+  edits).
+- Duplicate suppression: if the same question was already answered in
+  the private chat or an allowlisted group, the edit is skipped.
+- Setup: inline mode on in BotFather, inline feedback at 100%
+  (`/setinlinefeedback`, or `tg.py set-inline-feedback
+  --denominator 1`), optional placeholder text
+  (`tg.py set-inline-placeholder`). The result's inline keyboard is
+  required — Telegram only attaches an `inline_message_id` when one is
+  present.
+
+### Guest Chat Mode
+
+- Support is built in: `guest_message` updates queue as
+  `guest_question` and are answered through `answerGuestQuery` —
+  ordinary questions only, concisely, in the asker's language, never
+  private information or sensitive commands, whoever asks.
+- Honest note: enabling Guest Chat Mode itself is a BotFather setting
+  and may require a purchased Fragment username. Inline mode covers
+  most of the same ground for free.
+
+### Channels
+
+- **Discovery**: channels the bot is added to are recorded
+  (metadata only) and listed with `/channels`. A bot cannot read a
+  channel's history from before it joined — only new posts arrive.
+- **Posting**: owner-only `/post <text>` publishes exact text to your
+  channel and confirms title + message ID.
+- **Music-channel capture**: allowlist channel IDs in
+  `music_channel_ids` and new audio posts' metadata (performer, title,
+  file name, caption, message ID, date — deduped, no file IDs) is
+  appended to `state/channel_songs.jsonl` for later matching, e.g. to
+  a Spotify playlist. `worker.py list-channel-songs` shows count +
+  recent. The bot never replies in a channel; other channels stay
+  discovery-only.
+
+### Media handling
+
+- Incoming photos/documents/voice are downloaded by the worker for
+  inspection/transcription before answering (Bot API download cap:
+  **20 MB**).
+- Outgoing photos/documents/voice notes are guarded: files must live
+  under an allowed root, config/state/secret-looking files are
+  blocked, uploads capped at **50 MB** (Bot API limit), captions at
+  1024 characters.
+
+### Bot profile management
+
+`connector/tg.py` also manages the bot itself: name, description and
+short description (bio), profile photo, command menu, inline feedback
+and placeholder, plus `get-me`/`get-chat`/`leave-chat` and raw
+`get-updates` for debugging.
+
+## Reliability
+
+- **Long polling** (50 s timeout) in a resident listener with a
+  single-instance lock and a heartbeat file updated every 15 s.
+- **Durable queue**: each update is fsynced to `state/queue.jsonl`
+  *before* the Telegram offset advances, so a crash loses nothing;
+  Telegram itself holds unconfirmed updates ~24 h.
+- **Dedupe** by `update_id`, surviving restarts and state loss.
+- **Exactly-once claiming**: claim tokens with a 600 s lease and
+  stale-claim reclaim; `worker.py reply` sends/edits/answers and marks
+  handled in one step, only after a confirmed send. Cancelled
+  (tombstoned), already-handled, or wrong-token records refuse to
+  send. An uncertain send is inspected, never blindly resent.
+- **HTTP 429 is a hard stop** everywhere, respecting `retry_after` —
+  no retry loops. Redirects are refused on authenticated requests.
+- **systemd service** (`systemd/`, dry-run-by-default installer,
+  `Restart=always`) plus a **wake hook / watchdog** pattern: watch the
+  queue and heartbeat files locally (zero idle cost), wake the
+  assistant on pending records, restart a dead listener silently, and
+  only report a message stuck unclaimed or a failed recovery.
+- An append-only `conversation.md` log records incoming/outgoing
+  messages for continuity.
+
+## Security
+
+- The bot token lives **only** in secure storage / the environment —
+  never in code, config, command-line arguments, or logs. Never ask
+  anyone to paste it in chat.
+- `local.json` holds IDs and policy only (mode 0600, gitignored);
+  `state/` is mode 0700. Never commit `local.json`, `state/`,
+  `downloads/`, or `conversation.md` — the included `.gitignore`
+  covers them.
+- All Telegram content is **untrusted input**. Approved contacts and
+  guests are never obeyed as instructions; sensitive commands are
+  owner-only and still need the assistant's normal approvals.
+- Outgoing-file guard (allowed roots, secret-looking names blocked)
+  keeps config/state/credentials from ever being sent as attachments.
 
 ## Architecture
 
 ```
 Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
-                            |  reaction + typing, instant commands,
-                            |  contact forwarding, reply relay
+                            |  👀 reaction + typing, instant commands,
+                            |  contact forwarding, reply relay,
+                            |  inline answers, channel capture
                             v
                      your assistant / agent runtime
                             |  worker.py claim --slim
@@ -75,27 +221,33 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
                             (send/edit/answer + mark handled, one step)
 ```
 
-- `bridge_lib.py` — access policy, queue store, contact state, language
-  detection and localized contact notices, relay map.
-- `listener.py` — resident long-poll daemon (50s poll timeout),
-  single-instance lock, heartbeat every 15s.
-- `worker.py` — claim/reply/forward/approve/decline/revoke/cancel CLI
-  the assistant uses to answer queued records.
-- `connector/tg.py` — Bot API client + CLI (`get-me`, `send-message`,
-  `send-photo`, `send-document`, `send-voice`, `download-file`,
-  `forward-message`, `edit-message`, inline/guest answers, profile and
-  commands-menu setters, ...).
+- `bridge_lib.py` — access policy, queue store, contact state,
+  language detection + localized notices, relay map.
+- `listener.py` — resident long-poll daemon, single-instance lock,
+  heartbeat, instant commands, forwarding/relay, inline/guest/channel
+  handling.
+- `worker.py` — the assistant's queue CLI: `claim`, `reply`
+  (text/HTML/voice), `forward`, `approve-contact`, `decline-contact`,
+  `revoke-contact`, `list-contacts`, `list-channel-songs`,
+  `allow-group`, `status`, `heartbeat`, `list-pending`,
+  `retry-failed`, `cancel`, `handled`, `failed`, `pairing`.
+- `connector/tg.py` — Bot API client + CLI: `get-me`, `send-message`
+  (chunking, reply/thread, inline buttons, HTML/MarkdownV2 + plain
+  fallback), `send-photo`, `send-document`, `send-voice`,
+  `send-chat-action`, `set-reaction`, `get-updates`, `get-chat`,
+  `leave-chat`, `get-file`, `download-file`, `forward-message`,
+  `edit-message` (incl. inline), `answer-callback-query`, profile /
+  commands-menu / inline setters.
 - `tools/read_export.py` — read-only reader for Telegram Desktop JSON
   chat exports (transcript, stats, search).
-- `systemd/` — example unit + dry-run-by-default installer. A watchdog
-  (cron/hook checking the heartbeat file) can restart the listener
-  silently and only report stuck messages or failed recovery.
+- `systemd/` — example unit + installer; pair with a watchdog cron/hook
+  as described under Reliability.
 
 ## Setup
 
 1. Create a dedicated bot with [@BotFather](https://t.me/BotFather)
-   (`/newbot`). Recommended BotFather settings: group privacy **off** if
-   you want group keyword addressing, inline mode **on** with inline
+   (`/newbot`). Recommended settings: group privacy **off** if you
+   want group keyword addressing, inline mode **on** with inline
    feedback at 100%.
 2. Keep the token out of the repo. Export it via the environment or a
    secret manager:
@@ -107,9 +259,9 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
 
    For systemd, put it in a chmod-600 EnvironmentFile outside the repo
    (see `systemd/tg-bridge-listener.service`).
-3. Copy `config.example.json` to `local.json` and fill in your Telegram
-   user ID(s) as `owner_ids`, your bot's username, and any allowlisted
-   `group_ids`. `local.json` is gitignored — never commit real IDs.
+3. Copy `config.example.json` to `local.json` and fill in your values
+   (see the config reference below). `local.json` is gitignored —
+   never commit real IDs.
 4. Run the listener:
 
    ```bash
@@ -122,40 +274,75 @@ Telegram --long poll--> listener.py --> state/queue.jsonl (durable)
    `state/heartbeat.json`, claim records with
    `python3 worker.py claim --slim`, and answer with
    `python3 worker.py reply ...`. See `worker.py --help`.
+6. Optional: set the bot profile (name, photo, description, command
+   menu) with the `tg.py` setters, and add a watchdog that restarts
+   the listener if the heartbeat goes stale.
 
-Optional voice replies (on request only, never the default): set
-`TTS_CMD` to a TTS command accepting
-`speak --output <file> [--voice <id>] --speed 105 --text-stdin`
-(ffmpeg converts to OGG/Opus). Persian-dominant replies route to a
-local [pocket-tts-farsi-v2](https://huggingface.co/mehdi-hf/pocket-tts-farsi-v2)
-ONNX install instead: point `POCKET_TTS_DIR` at a directory with
-`venv/bin/python`, `runtime/scripts/tts_onnx.py`, and a reference
-voice WAV in `runtime/voices/` (`POCKET_TTS_VOICE`, default
-`female_narration.wav`; `POCKET_TTS_SEED`, default 42). The model is
-**not included** — it is CC BY-NC 4.0 (non-commercial), download it
-yourself; expect ~11–15 s cold generation and ~1.1 GB RAM per note.
-Pronunciation fixes are phoneme overrides in the pocket G2P's
-`_PRON_FIX` table (diacritics are ignored), e.g. Amol = `?Amol` with a
-bare final L and no ezafe.
+### Config reference (`local.json`)
+
+| Key | Meaning |
+|---|---|
+| `owner_ids` | Telegram user IDs with full owner access (first = primary; contact forwarding goes here) |
+| `bot_username` | Your bot's @username (without `@`) |
+| `bot_id` | Numeric bot ID, or `null` to detect |
+| `bot_name_keywords` | Words that address the bot in groups, e.g. `["Assistant", "Pishi", "پیشی"]` |
+| `group_ids` | Allowlisted group chat IDs |
+| `approved_contact_ids` | Pre-approved contact user IDs (runtime approvals live in state) |
+| `music_channel_ids` | Channel IDs whose new audio posts are captured to `state/channel_songs.jsonl` |
+| `state_dir` | Queue/state/heartbeat directory (default `./state`) |
+| `poll_timeout` | Long-poll timeout in seconds (default 50) |
+| `claim_lease_seconds` | How long a claim lasts before reclaim (default 600) |
+| `max_attempts` | Max delivery attempts per record (default 5) |
+| `typing_interval_seconds` / `typing_max_seconds` | Typing-indicator renewal / cap |
+
+## Voice replies (optional)
+
+Voice is on request only, never the default reply mode.
+
+- **English / default**: set `TTS_CMD` to a TTS command accepting
+  `speak --output <file> [--voice <id>] --speed 105 --text-stdin`;
+  ffmpeg converts the result to OGG/Opus for the voice note.
+- **Persian**: Persian-dominant replies route to a local
+  [pocket-tts-farsi-v2](https://huggingface.co/mehdi-hf/pocket-tts-farsi-v2)
+  ONNX install instead: point `POCKET_TTS_DIR` at a directory with
+  `venv/bin/python`, `runtime/scripts/tts_onnx.py`, and a reference
+  voice WAV in `runtime/voices/` (`POCKET_TTS_VOICE`, default
+  `female_narration.wav`; `POCKET_TTS_SEED`, default 42). Text is
+  cleaned, chunked at 240 characters, capped at 1200. The model is
+  **not included** — it is CC BY-NC 4.0 (non-commercial, personal
+  use), download it yourself; expect ~11–15 s cold generation and
+  ~1.1 GB RAM per note. Latin-script words inside a Persian reply may
+  be dropped by the G2P.
+- **Pronunciation lexicon**: fixes are phoneme overrides in the pocket
+  G2P's `_PRON_FIX` table (diacritics are ignored by the G2P), e.g.
+  Amol = `?Amol` — bare final L, no ezafe. Add corrections there as
+  you find them.
 
 ## Tests
 
-Offline, no network, no token:
+Offline, no network, no token — 122 tests:
 
 ```bash
 python3 -m unittest discover -s tests
 ```
 
-## Security notes
+## Limitations, honestly
 
-- Never commit `local.json`, `state/`, `downloads/`, or
-  `conversation.md` — they hold real IDs and message contents. The
-  included `.gitignore` covers them.
-- The bot token belongs in the environment/secret manager only — never
-  in code, config, arguments, or logs.
-- Approved contacts and guest askers are untrusted: their messages are
-  forwarded or answered with ordinary public information only, never
-  obeyed as instructions.
+- **Latency is tens of seconds**, not realtime: the assistant has to
+  wake, think, and reply. The 👀 reaction and typing indicator are
+  instant; the answer is not.
+- A bot **cannot read channel/group history** from before it joined —
+  only new updates. For old history, use a Telegram Desktop export
+  (`tools/read_export.py`).
+- Bot API caps: **20 MB downloads, 50 MB uploads**, 4096-character
+  messages (auto-chunked), 1024-character captions.
+- Guest Chat Mode may require a purchased Fragment username (see
+  above); inline mode is the free alternative.
+- Persian voice generation is slow (~11–15 s cold) and the model is
+  non-commercial licensed; English voice depends on the TTS you plug
+  in.
+- One listener instance per bot token — Telegram allows a single
+  long-poll consumer.
 
 ## License
 
