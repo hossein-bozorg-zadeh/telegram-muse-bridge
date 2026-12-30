@@ -22,6 +22,7 @@ import argparse
 import json
 import mimetypes
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -154,30 +155,66 @@ class RateLimitError(TelegramError):
 
 
 def chunk_text(text: str, limit: int = MAX_TEXT_LEN) -> list[str]:
-    """Split text into <=limit chunks, preferring newline/space boundaries.
+    """Split into <=limit chunks, code-fence aware.
 
-    Concatenating the chunks reproduces the original text exactly.
+    Prefers newline/space boundaries. If a cut would land inside a ```
+    fence, the chunk is closed with ``` and the next chunk reopens the
+    fence (with its language tag), so every chunk renders standalone.
+    Inspired by z1010223zero-pixel/telegram-muse-bridge (MIT) splitter.
     """
     if limit <= 0:
         raise ValueError("limit must be positive")
     if not text:
         return []
-    chunks = []
-    rest = text
-    while len(rest) > limit:
-        window = rest[:limit]
+    chunks, rest, reopen = [], text, ""
+    while len(reopen) + len(rest) > limit:
+        room = limit - len(reopen) - 5  # reserve closing fence
+        window = rest[:room]
         cut = window.rfind("\n")
-        if cut < limit // 2:
+        if cut < room // 2:
             cut = window.rfind(" ")
-        if cut < limit // 2:
-            cut = limit
+        cut = room if cut < room // 2 else cut + 1
+        piece, rest = rest[:cut], rest[cut:]
+        fences = re.findall(r"^```([^\n`]*)", reopen + piece, re.M)
+        chunk = reopen + piece
+        if len(fences) % 2 == 1:  # cut inside a fence: close + reopen
+            lang = fences[-1].strip()
+            if not chunk.endswith("\n"):
+                chunk += "\n"
+            chunk += "```"
+            reopen = f"```{lang}\n"
         else:
-            cut += 1  # keep the separator at the end of this chunk
-        chunks.append(rest[:cut])
-        rest = rest[cut:]
+            reopen = ""
+        chunks.append(chunk)
     if rest:
-        chunks.append(rest)
+        chunks.append(reopen + rest)
     return chunks
+
+
+_RTL_RE = re.compile(r"[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF]")
+_RICH_RE = re.compile(r"(?m)^(#{1,6}\s|\|.*\|\s*$|```|\$\$|\|\|)")
+
+
+def is_rtl_text(text: str) -> bool:
+    """True when RTL-script chars dominate the letters in text."""
+    rtl = len(_RTL_RE.findall(text or ""))
+    latin = len(re.findall(r"[A-Za-z]", text or ""))
+    return rtl > 0 and rtl >= latin
+
+
+def apply_auto_rtl(text: str) -> str:
+    """Prefix RTL-dominant lines with RLM so Telegram aligns them right."""
+    out = []
+    for line in (text or "").split("\n"):
+        if line.strip() and is_rtl_text(line) and not line.startswith("\u200f"):
+            line = "\u200f" + line
+        out.append(line)
+    return "\n".join(out)
+
+
+def looks_rich(text: str) -> bool:
+    """Headings/tables/fences/math/spoilers benefit from Rich Messages."""
+    return bool(_RICH_RE.search(text or "")) or len(text or "") > MAX_TEXT_LEN
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -308,7 +345,8 @@ class TelegramClient:
             content_type = "application/json"
         request = urllib.request.Request(
             url, data=body, method="POST",
-            headers={"Content-Type": content_type})
+            headers={"Content-Type": content_type,
+                     "Connection": "keep-alive"})
         try:
             with self._opener.open(
                     request, timeout=timeout or self.http_timeout) as response:
@@ -342,7 +380,9 @@ class TelegramClient:
                      reply_to_message_id: int | None = None,
                      parse_mode: str | None = None,
                      message_thread_id: int | None = None,
-                     buttons: list | None = None) -> list[dict]:
+                     buttons: list | None = None,
+                     rich: bool = False,
+                     auto_rtl: bool = False) -> list[dict]:
         if not text:
             raise ValueError("text must not be empty")
         if parse_mode is not None and parse_mode not in (
@@ -350,6 +390,17 @@ class TelegramClient:
             raise ValueError(f"unknown parse_mode: {parse_mode}")
         if buttons is not None:
             buttons = validate_buttons(buttons)
+        if rich and not buttons:
+            try:
+                return [self.send_rich_message(
+                    chat_id, text, reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id)]
+            except RateLimitError:
+                raise  # 429 hard stop, never fall through to another send
+            except TelegramError:
+                pass  # rich unsupported/degraded: HTML/plain fallback below
+        if auto_rtl:
+            text = apply_auto_rtl(text)
         chunks = chunk_text(text)
         results = []
         for index, chunk in enumerate(chunks):
@@ -449,6 +500,170 @@ class TelegramClient:
             raise ValueError("placeholder must be 1-64 chars")
         return bool(self.call("setMySettings", {
             "inline_query_placeholder": placeholder}))
+
+    def send_rich_message(self, chat_id: int, text: str, *,
+                          reply_to_message_id: int | None = None,
+                          message_thread_id: int | None = None,
+                          is_rtl: bool | None = None) -> dict:
+        """sendRichMessage (Bot API Rich Messages, up to 32768 chars).
+
+        Markdown input; tables/headings/spoilers/math render natively.
+        May be unsupported/degrade on plain bots — callers fall back to
+        sendMessage on TelegramError (never on 429). Inspired by
+        AZiPA/muse-telegram-bridge + bni016 (MIT) rich support.
+        """
+        if not text:
+            raise ValueError("text must not be empty")
+        if len(text) > 32768:
+            raise ValueError("rich text exceeds 32768 chars")
+        return self.call("sendRichMessage", {
+            "chat_id": chat_id,
+            "rich_message": {"markdown": text,
+                             "is_rtl": is_rtl_text(text) if is_rtl is None else is_rtl},
+            "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id})
+
+    def send_poll(self, chat_id: int, question: str, options: list, *,
+                  quiz: bool = False, correct_option_id: int | None = None,
+                  explanation: str | None = None, anonymous: bool = True,
+                  multiple: bool = False, open_period: int | None = None,
+                  message_thread_id: int | None = None,
+                  reply_to_message_id: int | None = None) -> dict:
+        opts = [str(o)[:100] for o in (options or []) if str(o).strip()]
+        if not question or not (2 <= len(opts) <= 10):
+            raise ValueError("poll needs a question and 2-10 options")
+        if quiz and correct_option_id is None:
+            raise ValueError("quiz poll needs correct_option_id")
+        return self.call("sendPoll", {
+            "chat_id": chat_id, "question": question[:300],
+            "options": [{"text": o} for o in opts],
+            "type": "quiz" if quiz else "regular",
+            "correct_option_id": correct_option_id,
+            "explanation": explanation[:200] if explanation else None,
+            "is_anonymous": anonymous,
+            "allows_multiple_answers": multiple or None,
+            "open_period": open_period,
+            "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id})
+
+    def stop_poll(self, chat_id: int, message_id: int) -> dict:
+        return self.call("stopPoll", {"chat_id": chat_id,
+                                      "message_id": message_id})
+
+    def send_location(self, chat_id: int, latitude: float, longitude: float,
+                      *, message_thread_id: int | None = None,
+                      reply_to_message_id: int | None = None) -> dict:
+        if not (-90 <= latitude <= 90 and -180 <= longitude <= 180):
+            raise ValueError("latitude/longitude out of range")
+        return self.call("sendLocation", {
+            "chat_id": chat_id, "latitude": latitude,
+            "longitude": longitude, "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id})
+
+    def send_venue(self, chat_id: int, latitude: float, longitude: float,
+                   title: str, address: str, *,
+                   message_thread_id: int | None = None) -> dict:
+        if not title or not address:
+            raise ValueError("venue needs title and address")
+        return self.call("sendVenue", {
+            "chat_id": chat_id, "latitude": latitude,
+            "longitude": longitude, "title": title[:256],
+            "address": address[:256],
+            "message_thread_id": message_thread_id})
+
+    def send_dice(self, chat_id: int, emoji: str = "🎲", *,
+                  message_thread_id: int | None = None) -> dict:
+        if emoji not in ("🎲", "🎯", "🏀", "⚽", "🎳", "🎰"):
+            raise ValueError(f"unsupported dice emoji: {emoji}")
+        return self.call("sendDice", {
+            "chat_id": chat_id, "emoji": emoji,
+            "message_thread_id": message_thread_id})
+
+    def send_contact(self, chat_id: int, phone_number: str,
+                     first_name: str, last_name: str | None = None, *,
+                     message_thread_id: int | None = None) -> dict:
+        if not phone_number or not first_name:
+            raise ValueError("contact needs phone_number and first_name")
+        return self.call("sendContact", {
+            "chat_id": chat_id, "phone_number": phone_number,
+            "first_name": first_name[:64], "last_name": last_name,
+            "message_thread_id": message_thread_id})
+
+    def send_sticker(self, chat_id: int, sticker: str, *,
+                     emoji: str | None = None,
+                     message_thread_id: int | None = None,
+                     reply_to_message_id: int | None = None) -> dict:
+        """sendSticker by file_id or URL (gap batch 9)."""
+        if not sticker:
+            raise ValueError("sticker file_id/URL required")
+        return self.call("sendSticker", {
+            "chat_id": chat_id, "sticker": sticker, "emoji": emoji,
+            "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id})
+
+    def get_sticker_set(self, name: str) -> dict:
+        if not name:
+            raise ValueError("sticker set name required")
+        return self.call("getStickerSet", {"name": name})
+
+    def pin_message(self, chat_id: int, message_id: int, *,
+                    silent: bool = True) -> bool:
+        return bool(self.call("pinChatMessage", {
+            "chat_id": chat_id, "message_id": message_id,
+            "disable_notification": silent or None}))
+
+    def unpin_message(self, chat_id: int,
+                      message_id: int | None = None) -> bool:
+        return bool(self.call("unpinChatMessage", {
+            "chat_id": chat_id, "message_id": message_id}))
+
+    def unpin_all_messages(self, chat_id: int) -> bool:
+        return bool(self.call("unpinAllChatMessages",
+                              {"chat_id": chat_id}))
+
+    def copy_message(self, chat_id: int, from_chat_id: int,
+                     message_id: int, *, caption: str | None = None,
+                     message_thread_id: int | None = None) -> dict:
+        return self.call("copyMessage", {
+            "chat_id": chat_id, "from_chat_id": from_chat_id,
+            "message_id": message_id, "caption": caption,
+            "message_thread_id": message_thread_id})
+
+    def copy_messages(self, chat_id: int, from_chat_id: int,
+                      message_ids: list, *,
+                      message_thread_id: int | None = None) -> list:
+        ids = [int(i) for i in (message_ids or [])][:100]
+        if not ids:
+            raise ValueError("message_ids required")
+        return self.call("copyMessages", {
+            "chat_id": chat_id, "from_chat_id": from_chat_id,
+            "message_ids": ids,
+            "message_thread_id": message_thread_id}) or []
+
+    def send_media_group(self, chat_id: int, media: list, *,
+                         caption: str | None = None,
+                         message_thread_id: int | None = None,
+                         reply_to_message_id: int | None = None) -> list:
+        """sendMediaGroup album out: 2-10 items {type, media(file_id/URL),
+        caption?}. Local-file albums need multipart attach:// (not here)."""
+        items = []
+        for m in (media or [])[:10]:
+            if not isinstance(m, dict) or m.get("type") not in (
+                    "photo", "video", "audio", "document") or not m.get("media"):
+                raise ValueError("media items need type + media (file_id/URL)")
+            item = {"type": m["type"], "media": m["media"]}
+            if m.get("caption"):
+                item["caption"] = str(m["caption"])[:1024]
+            items.append(item)
+        if not (2 <= len(items) <= 10):
+            raise ValueError("media group needs 2-10 items")
+        if caption and "caption" not in items[0]:
+            items[0]["caption"] = caption[:1024]
+        return self.call("sendMediaGroup", {
+            "chat_id": chat_id, "media": items,
+            "message_thread_id": message_thread_id,
+            "reply_to_message_id": reply_to_message_id}) or []
+
 
     def delete_message(self, chat_id: int, message_id: int) -> bool:
         """deleteMessage: delete a message in a chat.
@@ -606,6 +821,33 @@ class TelegramClient:
 
     def leave_chat(self, chat_id: int) -> bool:
         return bool(self.call("leaveChat", {"chat_id": chat_id}))
+
+    def restrict_chat_member(self, chat_id: int, user_id: int, *,
+                             can_send_messages: bool = False,
+                             until_date: int | None = None) -> bool:
+        """restrictChatMember (moderation; bot needs admin restrict
+        rights). Permissions object per Bot API ChatPermissions."""
+        perms = {"can_send_messages": bool(can_send_messages),
+                 "can_send_polls": bool(can_send_messages),
+                 "can_send_other_messages": bool(can_send_messages),
+                 "can_add_web_page_previews": bool(can_send_messages)}
+        payload = {"chat_id": chat_id, "user_id": user_id,
+                   "permissions": perms}
+        if until_date:
+            payload["until_date"] = int(until_date)
+        return bool(self.call("restrictChatMember", payload))
+
+    def ban_chat_member(self, chat_id: int, user_id: int, *,
+                        until_date: int | None = None) -> bool:
+        payload = {"chat_id": chat_id, "user_id": user_id}
+        if until_date:
+            payload["until_date"] = int(until_date)
+        return bool(self.call("banChatMember", payload))
+
+    def unban_chat_member(self, chat_id: int, user_id: int) -> bool:
+        return bool(self.call("unbanChatMember", {
+            "chat_id": chat_id, "user_id": user_id,
+            "only_if_banned": True}))
 
     def get_file(self, file_id: str) -> dict:
         return self.call("getFile", {"file_id": file_id})
@@ -780,6 +1022,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--thread-id", type=int)
     p.add_argument("--buttons",
                    help='inline keyboard as JSON rows of {text, callback_data}')
+    p.add_argument("--rich", action="store_true",
+                   help="try Rich Message first, fall back to plain/HTML")
+    p.add_argument("--auto-rtl", action="store_true",
+                   help="prefix RTL lines with RLM for right alignment")
 
     p = sub.add_parser("send-draft")
     p.add_argument("--chat-id", type=int, required=True)
@@ -900,6 +1146,34 @@ def main(argv: list[str] | None = None) -> int:
         help="inline query placeholder via setMySettings")
     p.add_argument("--text", required=True)
 
+    p = sub.add_parser("send-rich", help="Rich Message (fallback: send-message --rich)")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--text"); p.add_argument("--text-stdin", action="store_true")
+    p.add_argument("--reply-to", type=int); p.add_argument("--thread-id", type=int)
+
+    p = sub.add_parser("send-poll", help="poll/quiz; options repeatable")
+    p.add_argument("--chat-id", type=int, required=True)
+    p.add_argument("--question", required=True)
+    p.add_argument("--option", action="append", required=True)
+    p.add_argument("--quiz", action="store_true")
+    p.add_argument("--correct", type=int); p.add_argument("--explanation")
+    p.add_argument("--multiple", action="store_true")
+    p.add_argument("--open-period", type=int); p.add_argument("--thread-id", type=int)
+
+    p = sub.add_parser("stop-poll"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--message-id", type=int, required=True)
+    p = sub.add_parser("send-location"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--lat", type=float, required=True); p.add_argument("--lon", type=float, required=True); p.add_argument("--thread-id", type=int)
+    p = sub.add_parser("send-venue"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--lat", type=float, required=True); p.add_argument("--lon", type=float, required=True); p.add_argument("--title", required=True); p.add_argument("--address", required=True)
+    p = sub.add_parser("send-dice"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--emoji", default="🎲")
+    p = sub.add_parser("send-sticker"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--sticker", required=True, help="file_id or URL"); p.add_argument("--emoji"); p.add_argument("--thread-id", type=int)
+    p = sub.add_parser("get-sticker-set"); p.add_argument("--name", required=True)
+    p = sub.add_parser("send-contact"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--phone", required=True); p.add_argument("--first-name", required=True); p.add_argument("--last-name")
+    p = sub.add_parser("pin-message"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--message-id", type=int, required=True)
+    p = sub.add_parser("unpin-message"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--message-id", type=int)
+    p = sub.add_parser("unpin-all"); p.add_argument("--chat-id", type=int, required=True)
+    p = sub.add_parser("copy-message"); p.add_argument("--chat-id", type=int, required=True); p.add_argument("--from-chat-id", type=int, required=True); p.add_argument("--message-id", type=int, required=True); p.add_argument("--caption")
+    p = sub.add_parser("send-media-group", help="album out; --media-json list of {type,media}")
+    p.add_argument("--chat-id", type=int, required=True); p.add_argument("--media-json", required=True); p.add_argument("--caption"); p.add_argument("--thread-id", type=int)
+
     args = parser.parse_args(argv)
     client = TelegramClient()
     try:
@@ -910,7 +1184,7 @@ def main(argv: list[str] | None = None) -> int:
             result = client.send_message(
                 args.chat_id, _read_text_arg(args), reply_to_message_id=args.reply_to,
                 parse_mode=args.parse_mode, message_thread_id=args.thread_id,
-                buttons=buttons)
+                buttons=buttons, rich=args.rich, auto_rtl=args.auto_rtl)
         elif args.command == "send-draft":
             text = "" if args.empty else _read_text_arg(args)
             result = client.send_message_draft(
@@ -1014,6 +1288,40 @@ def main(argv: list[str] | None = None) -> int:
             result = client.set_inline_feedback(args.denominator)
         elif args.command == "set-inline-placeholder":
             result = client.set_inline_placeholder(args.text)
+
+        elif args.command == "send-rich":
+            result = client.send_message(args.chat_id, _read_text_arg(args),
+                reply_to_message_id=args.reply_to,
+                message_thread_id=args.thread_id, rich=True, auto_rtl=True)
+        elif args.command == "send-poll":
+            result = client.send_poll(args.chat_id, args.question, args.option,
+                quiz=args.quiz, correct_option_id=args.correct,
+                explanation=args.explanation, multiple=args.multiple,
+                open_period=args.open_period, message_thread_id=args.thread_id)
+        elif args.command == "stop-poll":
+            result = client.stop_poll(args.chat_id, args.message_id)
+        elif args.command == "send-location":
+            result = client.send_location(args.chat_id, args.lat, args.lon, message_thread_id=args.thread_id)
+        elif args.command == "send-venue":
+            result = client.send_venue(args.chat_id, args.lat, args.lon, args.title, args.address)
+        elif args.command == "send-dice":
+            result = client.send_dice(args.chat_id, args.emoji)
+        elif args.command == "send-sticker":
+            result = client.send_sticker(args.chat_id, args.sticker, emoji=args.emoji, message_thread_id=args.thread_id)
+        elif args.command == "get-sticker-set":
+            result = client.get_sticker_set(args.name)
+        elif args.command == "send-contact":
+            result = client.send_contact(args.chat_id, args.phone, args.first_name, args.last_name)
+        elif args.command == "pin-message":
+            result = client.pin_message(args.chat_id, args.message_id)
+        elif args.command == "unpin-message":
+            result = client.unpin_message(args.chat_id, args.message_id)
+        elif args.command == "unpin-all":
+            result = client.unpin_all_messages(args.chat_id)
+        elif args.command == "copy-message":
+            result = client.copy_message(args.chat_id, args.from_chat_id, args.message_id, caption=args.caption)
+        elif args.command == "send-media-group":
+            result = client.send_media_group(args.chat_id, json.loads(args.media_json), caption=args.caption, message_thread_id=args.thread_id)
         else:  # pragma: no cover
             parser.error(f"unknown command {args.command}")
     except RateLimitError as exc:
@@ -1025,7 +1333,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"ok": False, "error": str(exc)}), file=sys.stderr)
         return 1
     if args.command in ("send-message", "send-buttons", "send-document",
-                        "send-photo", "send-voice"):
+                        "send-photo", "send-voice", "send-rich", "send-poll",
+                        "send-location", "send-venue", "send-dice",
+                        "send-contact", "send-sticker", "copy-message", "send-media-group"):
         _record_sent_message(args.chat_id, result)
     elif args.command == "forward-message":
         _record_sent_message(args.to_chat_id, result)
