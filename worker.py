@@ -75,6 +75,10 @@ from gap78 import (  # noqa: E402
 from gap9 import (  # noqa: E402
     TopicLabels, fast_lane_status, memory_export, memory_import,
     multi_bot_status, take_screenshot)
+from link_analysis import link_buttons  # noqa: E402
+from miniapp import menu_button_payload, miniapp_status  # noqa: E402
+from multi_platform import platform_status  # noqa: E402
+from second_bot import second_bot_status  # noqa: E402
 
 DEFAULT_CONVERSATION_LOG = Path(__file__).resolve().parent / "conversation.md"
 
@@ -499,6 +503,7 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
              rich: bool | None = None,
              voice_runner=None, buttons: list | None = None,
              stream: bool = False, export_button: bool | None = None,
+             link_buttons_flag: bool | None = None,
              sleep=time.sleep, override_lock: bool = False) -> dict:
     """Send a reply and mark handled, with cancel/duplicate guards.
 
@@ -640,6 +645,13 @@ def do_reply(store: QueueStore, cfg: Config, *, update_id: int, token: str,
     # a button; listener sends state/exports/reply-<id>.md on tap.
     _owner_priv = bool(record and record.get("chat_type") == "private"
                        and record.get("from_id") in cfg.owner_ids)
+    # Link analysis (like Luna): summary reply carries download /
+    # full-text / translate / save / close buttons by default.
+    if (link_buttons_flag is not False and not buttons and _owner_priv
+            and record and record.get("kind") == "link_analysis"):
+        _lang = ((record.get("link_analysis") or {})
+                 .get("summary_language"))
+        buttons = link_buttons(update_id, "fa" if _lang == "fa" else "en")
     _want_export = (bool(getattr(cfg, "export_buttons", True))
                     and len(text) > 1500) if export_button is None \
         else export_button
@@ -832,6 +844,11 @@ def main(argv: list[str] | None = None) -> int:
                    help="disable Rich Message for this reply")
     p.add_argument("--stream", action="store_true",
                    help="streaming reply via progressive edits (guarded)")
+    p.add_argument("--link-buttons", action="store_true", default=None,
+                   help="force link-analysis action buttons (default on "
+                        "for link_analysis records)")
+    p.add_argument("--no-link-buttons", dest="link_buttons",
+                   action="store_false", help="no link action buttons")
     p.add_argument("--export-button", action="store_true", default=None,
                    help="force one-tap .md export button (owner-private)")
     p.add_argument("--override-lock", action="store_true", help="send despite /lock write-pause (owner decision)")
@@ -931,7 +948,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--chat-id", type=int); p.add_argument("--thread-id", type=int)
     p.add_argument("--label", help="set label (empty string clears)")
     sub.add_parser("fast-lane-status", help="fast-lane config/env status")
-    sub.add_parser("multi-bot-status", help="second-bot placeholder status")
+    sub.add_parser("multi-bot-status", help="second-bot status")
+    sub.add_parser("second-bot-status", help="second-bot status")
+    sub.add_parser("multi-platform-status",
+                   help="Discord/WhatsApp/Slack scaffold status")
+    sub.add_parser("miniapp-status", help="Mini App scaffold status")
+    p = sub.add_parser("miniapp-menu-button",
+                       help="set Mini App menu button (needs https url)")
+    p.add_argument("--chat-id", type=int)
     p = sub.add_parser("pairing")
     p.add_argument("action", choices=["enable", "disable", "status"])
     p.add_argument("--ttl", type=int, default=600,
@@ -1008,7 +1032,10 @@ def main(argv: list[str] | None = None) -> int:
                     "target_label", "side_chat", "ambient_context",
                     "short_memory", "rotated_to", "agent_task",
                     "quiet_hours", "source", "title",
-                    "reply_to_text", "reply_to_from_name")
+                    "reply_to_text", "reply_to_from_name",
+                    "link_analysis", "urls", "link_action",
+                    "link_origin_update_id", "quick_action",
+                    "platform", "miniapp_decision", "web_app_data")
             slim_records = []
             for r in result["records"]:
                 slim = {k: r.get(k) for k in keep}
@@ -1047,6 +1074,7 @@ def main(argv: list[str] | None = None) -> int:
                               parse_mode=args.parse_mode, voice=args.voice,
                               rich=args.rich, stream=args.stream,
                               export_button=args.export_button,
+                              link_buttons_flag=args.link_buttons,
                               buttons=rows or None,
                               override_lock=args.override_lock)
     elif args.command == "forward":
@@ -1192,8 +1220,25 @@ def main(argv: list[str] | None = None) -> int:
                       "config_labels": getattr(cfg, "topic_labels", {})}
     elif args.command == "fast-lane-status":
         result = {"ok": True, **fast_lane_status(cfg)}
-    elif args.command == "multi-bot-status":
-        result = {"ok": True, **multi_bot_status(cfg)}
+    elif args.command in ("multi-bot-status", "second-bot-status"):
+        result = {"ok": True, **second_bot_status(cfg)}
+    elif args.command == "multi-platform-status":
+        result = {"ok": True, **platform_status(cfg)}
+    elif args.command == "miniapp-status":
+        result = {"ok": True, **miniapp_status(cfg)}
+    elif args.command == "miniapp-menu-button":
+        payload = menu_button_payload(cfg)
+        if not payload.get("ok"):
+            result = payload
+        else:
+            try:
+                _load_tg_client().call(
+                    "setChatMenuButton",
+                    {"chat_id": args.chat_id,
+                     "menu_button": payload["menu_button"]})
+                result = {"ok": True, "menu_button_set": True}
+            except Exception as exc:
+                result = {"ok": False, "error": str(exc)}
     elif args.command == "pairing":
         if args.action == "enable":
             if cfg.owner_ids:

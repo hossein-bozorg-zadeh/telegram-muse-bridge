@@ -442,7 +442,7 @@ Voice is on request only, never the default reply mode.
 
 ## Tests
 
-Offline, no network, no token — 212 tests:
+Offline, no network, no token — 222 tests:
 
 ```bash
 python3 -m unittest discover -s tests
@@ -567,7 +567,7 @@ transcription stays primary. Streaming replies (`reply --stream`)
 send then progressively edit (≤8 edits, ≥1.2s apart, 429 stops).
 Long owner-private replies get a one-tap 📄 Export .md button
 (`export_buttons` config); tapping sends the stored file, owner-only.
-212 tests.
+222 tests.
 
 ## Owner commands (batch 5) + repo polish (batch 6) — 2026-12-30
 
@@ -590,7 +590,7 @@ Repo polish: GitHub Actions CI (offline tests + basic secret scan),
 CHANGELOG/SECURITY/CONTRIBUTING, `update.sh` (dry-run default;
 `--apply` = backup without state/local.json + tests + rollback on
 failure), failure-injection tests (corrupt state, 429, send failure
-not marked handled). 212 tests.
+not marked handled). 222 tests.
 
 ## Gap batches 7+8 (2026-12-30)
 Side-chat routing: `/chats`/`/sessions`, `/new <name>`, `/main`
@@ -619,7 +619,7 @@ flags/defers signalling. Web console opt-in
 `/keepawake`/`/sleep`/`/awake`: desired mode + heartbeat, honest
 VM-sleep limits. Ideas adapted from mohtagtry-create,
 ncholis/muse-ranch, abolfazlkakavand, Code-Hex/MuseKnock, z1010
-(MIT where stated, credited); own code in `gap78.py`. 212 tests.
+(MIT where stated, credited); own code in `gap78.py`. 222 tests.
 
 ## Gap batch 9 — final (2026-12-30)
 Fast-lane small talk opt-in (`fast_lane_enabled`, default OFF):
@@ -648,4 +648,46 @@ presence check). Topic-per-account labels:
 Docker: `Dockerfile` + `docker-compose.yml` + `.dockerignore`
 (token via runtime env only, config/state volumes). Ideas adapted
 from mohtagtry-create, niparato, z1010, znc15 (MIT where stated,
-credited); own code in `gap9.py`. 212 tests.
+credited); own code in `gap9.py`. 222 tests.
+
+## Link analysis (2026-12-30, like Luna/Yebe Khe)
+Owner-private message containing a URL queues with `link_analysis`
++ `urls` (config `link_analysis`, default ON); the agent opens the
+link with browser tools, summarises (Persian when the owner wrote
+Persian, else message language), and the reply carries buttons:
+⬇️ download media/video, 📄 full text, 🌐 translate, 💾 save,
+✖️ close. Taps queue `link_action` records owner-private only;
+close removes the keyboard. Quick-actions menu has 🔗 بررسی لینک;
+`/link <url>` queues directly. Security: bridge code never fetches
+URLs (no SSRF surface); private/loopback/link-local hosts,
+credential-bearing and non-http(s) URLs are flagged `blocked` for
+the agent to refuse; downloads only on explicit tap + normal
+approvals, never blindly executed. Own code in `link_analysis.py`
+(idea from Luna/Yebe Khe). 222 tests.
+
+## Multi-platform + second bot + Mini App scaffolds (2026-12-30)
+Hossein: add them, all disabled/opt-in, honest blockers.
+- Multi-platform (`multi_platform.py`): Discord/WhatsApp/Slack
+  adapters, config `discord_enabled`/`whatsapp_enabled`/
+  `slack_enabled` default OFF, tokens env/Secure Vault only
+  (TG_DISCORD_TOKEN; TG_WHATSAPP_TOKEN+TG_WHATSAPP_PHONE_ID;
+  TG_SLACK_BOT_TOKEN+TG_SLACK_APP_TOKEN), inbound normalises to
+  kind=platform_message, send refuses disabled/tokenless.
+  `worker.py multi-platform-status`. Hossein setup: Discord
+  developers portal bot + Message Content intent + invite;
+  Meta WhatsApp app + permanent token/phone id + public HTTPS
+  webhook; Slack app Socket Mode tokens + message events. Live
+  gateway/SDK send wiring after his setup. No login done.
+- Second bot (`second_bot.py`): real `listener.py --second-bot`
+  with separate state/queue (`second_bot_state_dir`, default
+  state-second/), token env TG_SECOND_BOT_TOKEN from Secure Vault
+  only. Disabled until Hossein creates BotFather bot, vaults
+  token, sets `second_bot_enabled`+`second_bot_username`.
+  `worker.py second-bot-status`.
+- Mini App (`miniapp/index.html`, `miniapp.py`): static approvals
+  page, read-only by default, `miniapp_enabled`/`miniapp_url`
+  menu-button toggle (`worker.py miniapp-status`/
+  `miniapp-menu-button`). NOT hosted: Hossein must host miniapp/
+  on public HTTPS and set BotFather menu button. Decide taps
+  queue miniapp_decision only if `miniapp_decide_enabled`, and
+  NEVER bypass Muse app approvals. 222 tests.

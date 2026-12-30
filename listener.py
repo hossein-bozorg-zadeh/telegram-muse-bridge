@@ -50,6 +50,11 @@ from gap78 import (  # noqa: E402
     serve_localhost, set_keepawake, summarize_text)
 from gap9 import (  # noqa: E402
     TopicLabels, fast_lane_external, fast_lane_reply, take_screenshot)
+from link_analysis import (  # noqa: E402
+    link_action_text, link_analysis_payload, parse_link_callback)
+from miniapp import parse_web_app_data  # noqa: E402
+from second_bot import (  # noqa: E402
+    build_second_config, env_token_transport, second_bot_enabled)
 
 log = logging.getLogger("tg-listener")
 
@@ -451,6 +456,27 @@ class Listener:
                 self._signal(record)
                 continue
             if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith("pishi:link:"):
+                record = self._link_action_record(callback, cfg, update_id)
+                if record is None:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason="link_button")
+                    counters["duplicates" if result["duplicate"]
+                             else "commands"] += 1
+                    continue
+                result = self.store.ingest(update_id, record)
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["queued"] += 1
+                try:
+                    self.client.answer_callback_query(
+                        callback.get("id"), "🔗 انجامش می‌دم")
+                except Exception:
+                    pass
+                self._signal(record)
+                continue
+            if isinstance(callback, dict) and str(
                     callback.get("data") or "").startswith("pishi:export:"):
                 result = self.store.ingest(
                     update_id, None, drop_reason="export_button")
@@ -589,6 +615,37 @@ class Listener:
             # contact relay and relevance so it never relays, queues, or
             # wakes the agent. Non-owners are dropped silently — they can
             # never delete anything through the bot.
+            # Mini App web_app_data (owner-private only): read-only
+            # by default; decide queues only if explicitly enabled
+            # and never bypasses Muse app approvals.
+            if record.get("web_app_data"):
+                decision_rec, notice = (None, "Owner only 🐱")
+                if (record.get("chat_type") == "private"
+                        and record.get("from_id") in cfg.owner_ids
+                        and not record.get("from_is_bot")):
+                    decision_rec, notice = parse_web_app_data(record, cfg)
+                if decision_rec is None:
+                    result = self.store.ingest(
+                        update_id, None, drop_reason="miniapp_readonly")
+                    if result["duplicate"]:
+                        counters["duplicates"] += 1
+                        continue
+                    counters["commands"] += 1
+                    try:
+                        self.client.send_message(
+                            record.get("chat_id"), notice,
+                            reply_to_message_id=record.get("message_id"))
+                    except Exception:
+                        pass
+                    continue
+                record.update(decision_rec)
+                record["is_owner"] = True
+                result = self.store.ingest(update_id, record)
+                counters["duplicates" if result["duplicate"]
+                         else "queued"] += 1
+                if not result["duplicate"]:
+                    self._signal(record)
+                continue
             delete_form = parse_delete_command(record.get("text") or "",
                                                cfg.bot_username)
             if delete_form is not None and not record.get("from_is_bot"):
@@ -621,6 +678,13 @@ class Listener:
                     continue
             # Instant commands: owner private chat only, answered directly
             # by the listener without queueing or waking the agent.
+            # /link <url>: queue as link analysis (owner-private).
+            if (record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and not record.get("from_is_bot")
+                    and (record.get("text") or "").strip().lower()
+                    .startswith("/link ")):
+                record["text"] = (record.get("text") or "").strip()[6:].strip()
             parsed = parse_owner_command(record.get("text") or "",
                                          cfg.bot_username)
             command, command_arg = parsed if parsed else (None, "")
@@ -786,6 +850,21 @@ class Listener:
             if decision == "queue":
                 record["reason"] = reason
                 record["is_owner"] = record.get("from_id") in cfg.owner_ids
+                # Link analysis (like Luna): owner-private URL message
+                # queues with link_analysis + urls; bridge never
+                # fetches the URL itself (agent opens it, blocked
+                # private/credential URLs refused agent-side).
+                if (reason == "owner_private"
+                        and getattr(cfg, "link_analysis", True)):
+                    _link = link_analysis_payload(
+                        record.get("text") or "",
+                        record.get("caption") or "",
+                        record.get("entities"))
+                    if _link:
+                        record["kind"] = "link_analysis"
+                        record["link_analysis"] = _link
+                        record["urls"] = _link["urls"]
+
                 # Side-chat routing label + rotation/short memory +
                 # ambient context (batches 7+8).
                 _routes = RouteStore(self.store.dir)
@@ -1042,6 +1121,7 @@ class Listener:
                  b("🌤️ هوا چطوره؟", "pishi:quick:weather")],
                 [b("💡 یه ایده بده", "pishi:quick:idea"),
                  b("🗓️ برنامهٔ امروزم", "pishi:quick:plan")],
+                [b("🔗 بررسی لینک", "pishi:quick:link")],
                 [b("🎙️ جواب صوتی: " + ("روشن ✅" if getattr(cfg, "voice_reply", False) else "خاموش"),
                    "pishi:ui:voice_toggle")],
                 [b("🗣️ صدای فارسی: " + {"gemini": "Gemini Kore", "piper": "Piper آفلاین سریع"}.get(getattr(cfg, "voice_engine_fa", "pocket"), "pocket آفلاین"),
@@ -1698,6 +1778,8 @@ class Listener:
         "weather": "🌤️ هوای امروز و فردا رو بگو؛ اگه شهرم رو نمی‌دونی بپرس.",
         "idea": "💡 یه ایدهٔ جالب و کاربردی برای امروزم بده.",
         "plan": "🗓️ کمکم کن امروزم رو برنامه‌ریزی کنم؛ اول بپرس چه کارهایی دارم.",
+        "link": "🔗 لینکت رو بفرست تا بررسیش کنم و خلاصه‌ش رو بگم؛ "
+                "بعدش دکمه‌های دانلود مدیا، متن کامل، ترجمه و ذخیره رو می‌بینی.",
     }
 
     def _quick_record(self, callback, cfg, update_id):
@@ -1715,6 +1797,53 @@ class Listener:
             "from_id": sender.get("id"), "from_is_bot": False,
             "text": self.QUICK_PROMPTS[key], "reason": "owner_private",
             "is_owner": True, "quick_action": key,
+        }
+
+    def _link_action_record(self, callback, cfg, update_id):
+        """Link button tap -> queued link_action (owner-private only).
+
+        Close removes the keyboard instantly, queues nothing. Other
+        actions queue with the original record's urls; download still
+        needs explicit agent-side approval handling, never automatic.
+        Returns None when handled/denied here.
+        """
+        sender = callback.get("from") or {}
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        parsed = parse_link_callback(callback.get("data") or "")
+        if (parsed is None or sender.get("id") not in cfg.owner_ids
+                or sender.get("is_bot") or chat.get("type") != "private"
+                or chat.get("id") != sender.get("id")):
+            try:
+                self.client.answer_callback_query(
+                    callback.get("id"), "Owner only 🐱")
+            except Exception:
+                pass
+            return None
+        action, origin_id = parsed
+        if action == "close":
+            try:
+                self.client.answer_callback_query(callback.get("id"), "✖️")
+                if message.get("message_id") is not None:
+                    self.client.edit_message_reply_markup(
+                        chat.get("id"), message.get("message_id"), [])
+            except Exception as exc:
+                log.warning("link close failed: %s", exc)
+            return None
+        origin = self.store.get_record(origin_id) or {}
+        urls = origin.get("urls") or (
+            (origin.get("link_analysis") or {}).get("urls") or [])
+        return {
+            "update_id": update_id, "message_id": message.get("message_id"),
+            "chat_id": chat.get("id"), "chat_type": "private",
+            "from_id": sender.get("id"), "from_is_bot": False,
+            "text": link_action_text(action, urls),
+            "reason": "owner_private", "is_owner": True,
+            "kind": "link_action", "link_action": action,
+            "link_origin_update_id": origin_id, "urls": urls,
+            "link_analysis": origin.get("link_analysis"),
+            "is_callback": True, "callback_query_id": callback.get("id"),
+            "callback_data": callback.get("data"),
         }
 
     def _reminders_path(self):
@@ -2260,6 +2389,10 @@ def main(argv: list[str] | None = None) -> int:
     print(CONTACT_BANNER, flush=True)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--second-bot", action="store_true",
+                        help="run second bot (separate state/queue; "
+                             "needs second_bot_enabled + "
+                             "TG_SECOND_BOT_TOKEN env)")
     parser.add_argument("--once", action="store_true",
                         help="poll a single batch and exit (manual testing)")
     parser.add_argument("--log-level", default="INFO")
@@ -2269,15 +2402,27 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
     def load_config() -> Config:
-        return Config.load(args.config)
+        base = Config.load(args.config)
+        return build_second_config(base) if args.second_bot else base
 
     cfg = load_config()
+    if args.second_bot:
+        if not second_bot_enabled(Config.load(args.config)):
+            log.error("second bot disabled: set second_bot_enabled "
+                      "after BotFather + Secure Vault token setup")
+            return 3
+        if not os.environ.get("TG_SECOND_BOT_TOKEN"):
+            log.error("TG_SECOND_BOT_TOKEN not set (Secure Vault env); "
+                      "second bot cannot start")
+            return 3
     lock_fd = _acquire_single_instance(cfg.state_dir)
     if lock_fd is None:
         log.error("another listener instance is already running; exiting")
         return 2
     store = QueueStore(cfg.state_dir)
-    client = tg.TelegramClient()
+    client = tg.TelegramClient(
+        transport=env_token_transport()) if args.second_bot \
+        else tg.TelegramClient()
     typing = TypingKeeper(client, store, interval=cfg.typing_interval,
                           max_seconds=cfg.typing_max_seconds)
     status = StatusKeeper(client, store,

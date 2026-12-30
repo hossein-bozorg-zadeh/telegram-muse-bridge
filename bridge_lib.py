@@ -110,6 +110,26 @@ class Config:
         self.fast_lane_external_enabled = bool(
             data.get("fast_lane_external_enabled", False))
         self.screen_enabled = bool(data.get("screen_enabled", False))
+        # Link analysis (like Luna, 2026-12-30): owner-private URL
+        # messages queue with link_analysis+urls; default ON.
+        self.link_analysis = bool(data.get("link_analysis", True))
+        # Multi-platform + second bot + Mini App scaffolds
+        # (2026-12-30): all opt-in/default OFF, tokens
+        # env/Secure Vault only, no login/hosting deployed.
+        self.discord_enabled = bool(data.get("discord_enabled", False))
+        self.whatsapp_enabled = bool(data.get("whatsapp_enabled", False))
+        self.slack_enabled = bool(data.get("slack_enabled", False))
+        self.platform_owner_ids = {
+            str(k): [str(x) for x in (v or [])] for k, v in
+            (data.get("platform_owner_ids") or {}).items()}
+        self.second_bot_enabled = bool(
+            data.get("second_bot_enabled", False))
+        self.second_bot_state_dir = str(
+            data.get("second_bot_state_dir") or "")
+        self.miniapp_enabled = bool(data.get("miniapp_enabled", False))
+        self.miniapp_url = str(data.get("miniapp_url") or "")
+        self.miniapp_decide_enabled = bool(
+            data.get("miniapp_decide_enabled", False))
         self.multi_bot_enabled = bool(data.get("multi_bot_enabled", False))
         self.second_bot_username = str(
             data.get("second_bot_username") or "").lstrip("@")
@@ -160,6 +180,13 @@ class Config:
             "auto_transcribe": self.auto_transcribe,
             "export_buttons": self.export_buttons,
             "streaming_replies": self.streaming_replies,
+            "link_analysis": self.link_analysis,
+            "discord_enabled": self.discord_enabled,
+            "whatsapp_enabled": self.whatsapp_enabled,
+            "slack_enabled": self.slack_enabled,
+            "second_bot_enabled": self.second_bot_enabled,
+            "miniapp_enabled": self.miniapp_enabled,
+            "miniapp_decide_enabled": self.miniapp_decide_enabled,
             "mtproto_enabled": self.mtproto_enabled,
             "ambient_group_buffer": self.ambient_group_buffer,
             "webhook_in_enabled": self.webhook_in_enabled,
@@ -418,7 +445,8 @@ def normalize_update(update: dict, *, received_at: float | None = None) -> dict 
     entities = []
     for ent in (message.get("entities") or []) + (message.get("caption_entities") or []):
         entities.append({k: ent.get(k) for k in
-                         ("type", "offset", "length", "user") if ent.get(k) is not None})
+                         ("type", "offset", "length", "user", "url")
+                         if ent.get(k) is not None})
     return {
         "update_id": update.get("update_id"),
         "received_at": received_at if received_at is not None else time.time(),
@@ -466,6 +494,8 @@ def normalize_update(update: dict, *, received_at: float | None = None) -> dict 
         "venue": message.get("venue"),
         "dice": message.get("dice"),
         "contact": message.get("contact"),
+        "web_app_data": ((message.get("web_app_data") or {})
+                         .get("data")),
     }
 
 

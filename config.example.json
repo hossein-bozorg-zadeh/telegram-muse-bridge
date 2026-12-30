@@ -48,5 +48,15 @@
   "screen_enabled": false,
   "multi_bot_enabled": false,
   "second_bot_username": "",
-  "topic_labels": {}
+  "topic_labels": {},
+  "link_analysis": true,
+  "discord_enabled": false,
+  "whatsapp_enabled": false,
+  "slack_enabled": false,
+  "platform_owner_ids": {},
+  "second_bot_enabled": false,
+  "second_bot_state_dir": "",
+  "miniapp_enabled": false,
+  "miniapp_url": "",
+  "miniapp_decide_enabled": false
 }
