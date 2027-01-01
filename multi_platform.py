@@ -1,6 +1,6 @@
 """Multi-platform adapters scaffold (Discord/WhatsApp/Slack), opt-in.
 
-Hossein 2026-12-30: "Dont need the multi platform but add it" — so
+the owner 2026-12-30: "Dont need the multi platform but add it" — so
 adapters exist, all DISABLED by default, no login, no credentials
 collected. Tokens only via env/Secure Vault placeholders:
   Discord:  TG_DISCORD_TOKEN
@@ -12,7 +12,7 @@ reason=platform_<name>. Platform senders never get owner authority
 unless their platform id is listed in config platform_owner_ids,
 and even then sensitive actions keep normal app approvals.
 Outbound send refuses while disabled/tokenless; live sending needs
-each platform's SDK/gateway wired by Hossein's setup (see README).
+each platform's SDK/gateway wired by the owner's setup (see README).
 """
 
 from __future__ import annotations
@@ -53,7 +53,7 @@ def platform_status(cfg, env: dict | None = None) -> dict:
         }
     return {"platforms": out,
             "note": "scaffold: disabled by default, no login; live "
-                    "gateway/SDK wiring needs Hossein's platform setup"}
+                    "gateway/SDK wiring needs the owner's platform setup"}
 
 
 def _record(platform, msg_id, chat_id, from_id, from_name, text, cfg):

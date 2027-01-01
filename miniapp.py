@@ -1,9 +1,9 @@
 """Mini App approvals scaffold (read-only by default, opt-in).
 
-Hossein 2026-12-30: add the mini app. Static page in miniapp/
+the owner 2026-12-30: add the mini app. Static page in miniapp/
 (index.html) + menu-button toggle. NOT hosted/deployed: Telegram
 Mini Apps need public HTTPS hosting + BotFather /setmenubutton
-(or setChatMenuButton with the hosted URL) — Hossein's steps in
+(or setChatMenuButton with the hosted URL) — the owner's steps in
 README. Approvals display is READ-ONLY; decide taps only queue an
 owner-private miniapp_decision record when miniapp_decide_enabled
 is explicitly on, and even then NEVER bypass Muse app approvals:

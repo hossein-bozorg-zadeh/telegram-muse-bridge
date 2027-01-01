@@ -30,7 +30,7 @@ from pathlib import Path
 # Local canned greetings only. Exact-ish matches so real questions
 # always reach the agent. Persian + English, matching reply language.
 _CANNED = {
-    "hi": "Hi Hossein 🐱", "hello": "Hello 🐱", "hey": "Hey 🐱",
+    "hi": "Hi the owner 🐱", "hello": "Hello 🐱", "hey": "Hey 🐱",
     "سلام": "سلام حسین 🐱", "درود": "درود 🐱",
     "خوبی": "خوبم، مرسی 🐱 تو خوبی؟", "چطوری": "خوبم 🐱",
     "how are you": "Good, thanks 🐱 You?",

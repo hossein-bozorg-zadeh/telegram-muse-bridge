@@ -1,6 +1,6 @@
 """Second Telegram bot support (real listener, disabled by default).
 
-Hossein 2026-12-30: add the second bot. It stays OFF until he
+the owner 2026-12-30: add the second bot. It stays OFF until he
 creates a BotFather bot and puts its token in Secure Vault, exposed
 to the listener process as env TG_SECOND_BOT_TOKEN (never config/
 files/logs/chat). Run: listener.py --second-bot — separate state/
@@ -33,7 +33,7 @@ def second_bot_status(cfg, env: dict | None = None) -> dict:
         "second_state_dir": str(second_state_dir(cfg)),
         "ready": enabled and token,
         "running": False,
-        "note": "disabled until Hossein creates a BotFather bot + "
+        "note": "disabled until the owner creates a BotFather bot + "
                 "Secure Vault token (TG_SECOND_BOT_TOKEN env) and "
                 "enables second_bot_enabled; then listener.py "
                 "--second-bot runs it with separate state/queue",

@@ -666,14 +666,14 @@ approvals, never blindly executed. Own code in `link_analysis.py`
 (idea from Luna/Yebe Khe). 222 tests.
 
 ## Multi-platform + second bot + Mini App scaffolds (2026-12-30)
-Hossein: add them, all disabled/opt-in, honest blockers.
+Owner request: add them, all disabled/opt-in, honest blockers.
 - Multi-platform (`multi_platform.py`): Discord/WhatsApp/Slack
   adapters, config `discord_enabled`/`whatsapp_enabled`/
   `slack_enabled` default OFF, tokens env/Secure Vault only
   (TG_DISCORD_TOKEN; TG_WHATSAPP_TOKEN+TG_WHATSAPP_PHONE_ID;
   TG_SLACK_BOT_TOKEN+TG_SLACK_APP_TOKEN), inbound normalises to
   kind=platform_message, send refuses disabled/tokenless.
-  `worker.py multi-platform-status`. Hossein setup: Discord
+  `worker.py multi-platform-status`. Owner setup: Discord
   developers portal bot + Message Content intent + invite;
   Meta WhatsApp app + permanent token/phone id + public HTTPS
   webhook; Slack app Socket Mode tokens + message events. Live
@@ -681,13 +681,13 @@ Hossein: add them, all disabled/opt-in, honest blockers.
 - Second bot (`second_bot.py`): real `listener.py --second-bot`
   with separate state/queue (`second_bot_state_dir`, default
   state-second/), token env TG_SECOND_BOT_TOKEN from Secure Vault
-  only. Disabled until Hossein creates BotFather bot, vaults
+  only. Disabled until the owner creates BotFather bot, vaults
   token, sets `second_bot_enabled`+`second_bot_username`.
   `worker.py second-bot-status`.
 - Mini App (`miniapp/index.html`, `miniapp.py`): static approvals
   page, read-only by default, `miniapp_enabled`/`miniapp_url`
   menu-button toggle (`worker.py miniapp-status`/
-  `miniapp-menu-button`). NOT hosted: Hossein must host miniapp/
+  `miniapp-menu-button`). NOT hosted: the owner must host miniapp/
   on public HTTPS and set BotFather menu button. Decide taps
   queue miniapp_decision only if `miniapp_decide_enabled`, and
   NEVER bypass Muse app approvals. 222 tests.

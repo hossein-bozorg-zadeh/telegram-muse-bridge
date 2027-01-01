@@ -36,8 +36,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent / "local.json"
-DEFAULT_STATE_DIR = Path(__file__).resolve().parent / "state"
+DEFAULT_CONFIG_PATH = Path.home() / "workspace/telegram-bridge/local.json"
+DEFAULT_STATE_DIR = Path.home() / "workspace/telegram-bridge/state"
 MAX_SEEN_IDS = 5000
 PAIRING_TTL_SECONDS = 600
 CONTACT_DECLINE_COOLDOWN_SECONDS = 30 * 24 * 3600
@@ -114,7 +114,7 @@ class Config:
         # messages queue with link_analysis+urls; default ON.
         self.link_analysis = bool(data.get("link_analysis", True))
         # Multi-platform + second bot + Mini App scaffolds
-        # (2026-12-30): all opt-in/default OFF, tokens
+        # (2026-12-30, the owner): all opt-in/default OFF, tokens
         # env/Secure Vault only, no login/hosting deployed.
         self.discord_enabled = bool(data.get("discord_enabled", False))
         self.whatsapp_enabled = bool(data.get("whatsapp_enabled", False))
@@ -229,7 +229,7 @@ class Config:
         self.owner_ids = owners
 
     def add_owner(self, user_id: int) -> list[int]:
-        """Persist an additional owner account (Owner may have several).
+        """Persist an additional owner account (the owner may have several).
 
         All owner_ids get identical access; owner_ids[0] remains the
         primary chat for approved-contact forwarding.
@@ -278,9 +278,9 @@ class Config:
                 "approved_contact_ids": ids}
 
     def set_chat_contact(self, user_id: int, enabled: bool) -> dict:
-        """Grant/remove direct chat access with Assistant for a contact.
+        """Grant/remove direct chat access with Pishi for a contact.
 
-        Chat contacts talk to Assistant directly (ordinary answers, never
+        Chat contacts talk to Pishi directly (ordinary answers, never
         owner authority). Enabling also approves the contact.
         """
         user_id = int(user_id)
@@ -656,7 +656,9 @@ def event_decision(record: dict, cfg: Config) -> tuple[str, str]:
         return ("queue", kind) if record.get("from_id") in cfg.owner_ids \
             else ("drop", "reaction_not_owner")
     if record.get("chat_id") in cfg.group_ids:
-        return "queue", kind
+        # Group reactions: owner only (others mirror-sync, never queue).
+        return ("queue", kind) if record.get("from_id") in cfg.owner_ids \
+            else ("drop", "reaction_group_non_owner")
     return "drop", "reaction_chat_not_allowlisted"
 
 
@@ -710,9 +712,9 @@ def chosen_inline_decision(record: dict, cfg: Config) -> tuple[str, str]:
     """Return (decision, reason) for an inline_question record.
 
     Only an owner gets an answer edited into their inline message.
-    Non-owners never even see an "Ask Assistant" result, so a non-owner
+    Non-owners never even see an "Ask Pishi" result, so a non-owner
     chosen result (e.g. forwarded) is dropped, never answered. An empty
-    query (the "Assistant, hello" greeting result) and a missing
+    query (the "Pishi, hello" greeting result) and a missing
     inline_message_id (result had no inline keyboard, so the message
     cannot be edited) are dropped too.
     """
@@ -776,8 +778,8 @@ def normalize_guest_message(update: dict, *,
 def guest_decision(record: dict, cfg: Config) -> tuple[str, str]:
     """Return (decision, reason) for a guest_question record.
 
-    When Guest Chat Mode is enabled: anyone may summon
-    Assistant by @mention in a chat she is not a member of and get an
+    the owner enabled Guest Chat Mode on 2026-12-28: anyone may summon
+    Pishi by @mention in a chat she is not a member of and get an
     ordinary answer in their own language. The record is untrusted
     third-party content — no private information, no sensitive
     commands, whoever asks (the worker prompt enforces that).
@@ -849,9 +851,12 @@ def relevance(record: dict, cfg: Config, *, pairing_active: bool = False,
       decline there is a 30-day silent cooldown). If no owner is configured
       yet and a short-lived pairing flag (created locally by the agent) is
       active, the first private sender is adopted as owner.
-    - Groups/supergroups: only allowlisted group IDs, and only when the bot
-      is mentioned, replied to, or addressed by a name keyword. This applies
-      to the owner too, so the bot never replies to every group message.
+    - Groups/supergroups: only allowlisted group IDs, only the owner
+      (either owner account), and only when the bot is mentioned, replied
+      to, or addressed by a name keyword. Other members' messages are
+      mirrored by the listener but never queued/agent-answered
+      (the owner, 2027-01-01). Owner must still address the bot, so it
+      never replies to every group message.
     - Everything else (channels, unknown chats, other bots) is dropped.
     """
     if record.get("from_is_bot"):
@@ -894,6 +899,12 @@ def relevance(record: dict, cfg: Config, *, pairing_active: bool = False,
             if from_id in cfg.owner_ids and addressed:
                 return "queue", "group_discovery"
             return "drop", "group_not_allowlisted"
+        if not addressed:
+            return "drop", "group_not_addressed"
+        if from_id not in cfg.owner_ids:
+            # Mirror-only for other members (listener mirrors before
+            # relevance); never queue/agent-answer them in groups.
+            return "drop", "group_non_owner_mirror_only"
         if record.get("is_callback"):
             return "queue", "group_callback"
         if cfg.bot_id and record.get("reply_to_from_id") == cfg.bot_id:
@@ -1222,14 +1233,14 @@ class QueueStore:
                           group_ids, window_seconds: float = 180) -> dict | None:
         """Find a recent visible-chat copy of an inline question, if any.
 
-        Double-answer avoidance: when Owner posts the inline result in
+        Double-answer avoidance: when the owner posts the inline result in
         his private chat or an allowlisted group, the bot sees the
-        "Assistant, <query>" message there AND gets a chosen_inline_result
+        "Pishi, <query>" message there AND gets a chosen_inline_result
         (which carries no chat_id, so the two cannot be matched exactly).
         Only a copy whose status is ``handled`` counts: that is the only
         proof the threaded reply there was actually sent. A pending /
         claimed / failed / cancelled copy may still fail (incident
-        once, the group reply 403'd after the bot left the group,
+        2026-12-27: the group reply 403'd after the bot left the group,
         and suppressing the inline edit left the question unanswered
         everywhere), so it must never suppress the inline edit. Race: if
         the inline record is answered while the visible copy is still
@@ -1241,7 +1252,7 @@ class QueueStore:
                          .split()).casefold()
         if not query:
             return None
-        wanted = {query, f"assistant, {query}"}
+        wanted = {query, f"pishi, {query}"}
         received = float(record.get("received_at") or 0)
         with self._locked():
             state = self._load_state()
@@ -1445,6 +1456,66 @@ class QueueStore:
             }
 
     # -- channel discovery --------------------------------------------------
+    def record_channel_post(self, post: dict) -> dict | None:
+        """Record channel identity from a channel_post, metadata only.
+
+        A bot that is a channel admin receives channel_post updates for NEW
+        posts only; the Bot API offers no channel-history read. We store
+        just enough to identify the channel later (id/title/username, last
+        post id/date, count) — never post text/caption/media — and never
+        queue it, so a busy channel cannot wake the agent or burn tokens.
+        """
+        chat = post.get("chat") or {}
+        chat_id = chat.get("id")
+        if chat.get("type") != "channel" or chat_id is None:
+            return None
+        now = time.time()
+        with self._locked():
+            channels: dict = {}
+            if self.channels_path.is_file():
+                try:
+                    loaded = json.loads(
+                        self.channels_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        channels = loaded
+                except (ValueError, OSError):
+                    channels = {}
+            entry = channels.get(str(chat_id)) or {
+                "chat_id": chat_id, "first_seen_at": now, "posts_seen": 0}
+            entry.update({
+                "chat_id": chat_id,
+                "title": chat.get("title"),
+                "username": chat.get("username"),
+                "last_seen_at": now,
+                "last_post_date": post.get("date"),
+                "last_message_id": post.get("message_id"),
+                "posts_seen": int(entry.get("posts_seen") or 0) + 1,
+            })
+            channels[str(chat_id)] = entry
+            tmp = self.channels_path.with_name(
+                self.channels_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(channels, fh, ensure_ascii=False)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.channels_path)
+            self._fsync_dir()
+            return dict(entry)
+
+    def list_channels(self) -> list[dict]:
+        """Known channels (discovery metadata), most recently seen first."""
+        with self._locked():
+            try:
+                channels = json.loads(
+                    self.channels_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return []
+        if not isinstance(channels, dict):
+            return []
+        return sorted((v for v in channels.values() if isinstance(v, dict)),
+                      key=lambda v: v.get("last_seen_at") or 0, reverse=True)
+
     # -- music-channel song capture ---------------------------------------
     def record_channel_song(self, post: dict,
                             music_channel_ids) -> dict | None:
@@ -1531,68 +1602,6 @@ class QueueStore:
         return {"count": len(songs), "songs": recent}
 
 
-
-    def record_channel_post(self, post: dict) -> dict | None:
-        """Record channel identity from a channel_post, metadata only.
-
-        A bot that is a channel admin receives channel_post updates for NEW
-        posts only; the Bot API offers no channel-history read. We store
-        just enough to identify the channel later (id/title/username, last
-        post id/date, count) — never post text/caption/media — and never
-        queue it, so a busy channel cannot wake the agent or burn tokens.
-        """
-        chat = post.get("chat") or {}
-        chat_id = chat.get("id")
-        if chat.get("type") != "channel" or chat_id is None:
-            return None
-        now = time.time()
-        with self._locked():
-            channels: dict = {}
-            if self.channels_path.is_file():
-                try:
-                    loaded = json.loads(
-                        self.channels_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded, dict):
-                        channels = loaded
-                except (ValueError, OSError):
-                    channels = {}
-            entry = channels.get(str(chat_id)) or {
-                "chat_id": chat_id, "first_seen_at": now, "posts_seen": 0}
-            entry.update({
-                "chat_id": chat_id,
-                "title": chat.get("title"),
-                "username": chat.get("username"),
-                "last_seen_at": now,
-                "last_post_date": post.get("date"),
-                "last_message_id": post.get("message_id"),
-                "posts_seen": int(entry.get("posts_seen") or 0) + 1,
-            })
-            channels[str(chat_id)] = entry
-            tmp = self.channels_path.with_name(
-                self.channels_path.name + f".tmp-{uuid.uuid4().hex[:8]}")
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(channels, fh, ensure_ascii=False)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, self.channels_path)
-            self._fsync_dir()
-            return dict(entry)
-
-    def list_channels(self) -> list[dict]:
-        """Known channels (discovery metadata), most recently seen first."""
-        with self._locked():
-            try:
-                channels = json.loads(
-                    self.channels_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return []
-        if not isinstance(channels, dict):
-            return []
-        return sorted((v for v in channels.values() if isinstance(v, dict)),
-                      key=lambda v: v.get("last_seen_at") or 0, reverse=True)
-
-
     # -- approved contacts --------------------------------------------------
     def _load_contacts_locked(self) -> dict:
         try:
@@ -1632,9 +1641,9 @@ class QueueStore:
         return counts
 
     # -- owner -> contact reply relay ---------------------------------------
-    # Maps a message Assistant sent into the owner's private chat (the header,
+    # Maps a message Pishi sent into the owner's private chat (the header,
     # the forwarded original, or a relayed copy) back to the contact it
-    # came from, so Owner can answer by replying to that message.
+    # came from, so the owner can answer by replying to that message.
     def record_relay(self, owner_chat_id, owner_message_id, contact_id,
                      contact_message_id=None) -> None:
         if not owner_chat_id or not owner_message_id or not contact_id:
@@ -1962,7 +1971,7 @@ class QueueStore:
 # Approved-contact flow (shared by listener commands and worker.py)
 # --------------------------------------------------------------------------
 
-# Languages Assistant can answer contacts in. Detection uses the message
+# Languages Pishi can answer contacts in. Detection uses the message
 # script first, then Telegram's language_code for the sender.
 SUPPORTED_LANGUAGES = ("en", "fa", "ar", "ur", "ru", "uk", "tr", "az",
                        "es", "fr", "de", "it", "pt", "he", "hi", "zh",
@@ -2004,18 +2013,18 @@ def detect_language(text: str, language_code: str | None = None) -> str:
 
 CONTACT_TEXTS = {
     "request": {
-        "en": ("Hi, I'm Assistant, the owner's private assistant. I've noted your "
-               "message and will show it to Owner. It will only be "
+        "en": ("Hi, I'm Pishi, the owner's private assistant. I've noted your "
+               "message and will show it to the owner. It will only be "
                "forwarded to him if he approves you as a contact, and I "
                "can't promise a reply."),
-        "fa": ("سلام، من دستیار‌ام، دستیار شخصی مالک. پیامت رو ثبت کردم و به "
-               "مالک نشونش می‌دم. فقط وقتی برای او فرستاده می‌شه که تو رو "
+        "fa": ("سلام، من پیشی‌ام، دستیار شخصی حسین. پیامت رو ثبت کردم و به "
+               "حسین نشونش می‌دم. فقط وقتی برای او فرستاده می‌شه که تو رو "
                "به‌عنوان مخاطب تأیید کنه و نمی‌تونم قول پاسخ بدم."),
         "ar": ("مرحبًا، أنا بيشي، المساعد الشخصي لحسين. لقد سجّلت رسالتك "
                "وسأعرضها على حسين. لن تُرسَل إليه إلا إذا وافق عليك كجهة "
                "اتصال، ولا أستطيع أن أعدك برد."),
-        "ur": ("سلام، میں دستیار ہوں، مالک کا ذاتی معاون۔ آپ کا پیغام نوٹ کر لیا "
-               "ہے اور مالک کو دکھاؤں گا۔ یہ صرف اسی صورت میں اسے بھیجا جائے "
+        "ur": ("سلام، میں پیشی ہوں، حسین کا ذاتی معاون۔ آپ کا پیغام نوٹ کر لیا "
+               "ہے اور حسین کو دکھاؤں گا۔ یہ صرف اسی صورت میں اسے بھیجا جائے "
                "گا جب وہ آپ کو رابطے کے طور پر منظور کرے، اور میں جواب کا "
                "وعدہ نہیں کر سکتا۔"),
         "ru": ("Привет, я Пиши, личный помощник Хоссейна. Я записал ваше "
@@ -2026,31 +2035,31 @@ CONTACT_TEXTS = {
                "повідомлення і покажу його Хоссейну. Воно буде переслане "
                "йому, лише якщо він схвалить вас як контакт, і я не можу "
                "обіцяти відповідь."),
-        "tr": ("Merhaba, ben Assistant, Owner'in kişisel asistanıyım. "
-               "Mesajınızı not ettim ve Owner'e göstereceğim. Yalnızca "
+        "tr": ("Merhaba, ben Pishi, the owner'in kişisel asistanıyım. "
+               "Mesajınızı not ettim ve the owner'e göstereceğim. Yalnızca "
                "sizi kişi olarak onaylarsa ona iletilecek ve cevap sözü "
                "veremem."),
         "az": ("Salam, mən Pişiyəm, Hüseynin şəxsi köməkçisiyəm. Mesajınızı "
                "qeyd etdim və Hüseynə göstərəcəyəm. Yalnız o sizi əlaqə "
                "kimi təsdiqləsə ona göndəriləcək və cavab vəd edə bilmərəm."),
-        "es": ("Hola, soy Assistant, el asistente personal de Owner. He "
-               "anotado tu mensaje y se lo mostraré a Owner. Solo se le "
+        "es": ("Hola, soy Pishi, el asistente personal de the owner. He "
+               "anotado tu mensaje y se lo mostraré a the owner. Solo se le "
                "reenviará si te aprueba como contacto, y no puedo prometer "
                "una respuesta."),
-        "fr": ("Bonjour, je suis Assistant, l'assistant personnel de Owner. "
-               "J'ai noté votre message et je le montrerai à Owner. Il "
+        "fr": ("Bonjour, je suis Pishi, l'assistant personnel de the owner. "
+               "J'ai noté votre message et je le montrerai à the owner. Il "
                "ne lui sera transmis que s'il vous approuve comme contact, "
                "et je ne peux pas promettre de réponse."),
-        "de": ("Hallo, ich bin Assistant, the owner's persönlicher Assistent. Ich "
-               "habe Ihre Nachricht notiert und werde sie Owner zeigen. "
+        "de": ("Hallo, ich bin Pishi, the owners persönlicher Assistent. Ich "
+               "habe Ihre Nachricht notiert und werde sie the owner zeigen. "
                "Sie wird nur an ihn weitergeleitet, wenn er Sie als Kontakt "
                "bestätigt, und ich kann keine Antwort versprechen."),
-        "it": ("Ciao, sono Assistant, l'assistente personale di Owner. Ho "
-               "annotato il tuo messaggio e lo mostrerò a Owner. Gli "
+        "it": ("Ciao, sono Pishi, l'assistente personale di the owner. Ho "
+               "annotato il tuo messaggio e lo mostrerò a the owner. Gli "
                "verrà inoltrato solo se ti approva come contatto, e non "
                "posso promettere una risposta."),
-        "pt": ("Olá, sou Assistant, o assistente pessoal do Owner. Anotei a "
-               "sua mensagem e vou mostrá-la ao Owner. Ela só será "
+        "pt": ("Olá, sou Pishi, o assistente pessoal do the owner. Anotei a "
+               "sua mensagem e vou mostrá-la ao the owner. Ela só será "
                "encaminhada se ele aprovar você como contato, e não posso "
                "prometer uma resposta."),
         "he": ("שלום, אני פישי, העוזר האישי של חוסיין. רשמתי את ההודעה שלך "
@@ -2060,25 +2069,25 @@ CONTACT_TEXTS = {
                "नोट कर लिया है और होसैन को दिखाऊँगा। यह उसे तभी भेजा जाएगा "
                "जब वह आपको संपर्क के रूप में मंज़ूर करे, और मैं जवाब का "
                "वादा नहीं कर सकता।"),
-        "zh": ("你好，我是 Assistant，Owner 的私人助理。我已记下你的消息，会给 "
-               "Owner 看。只有当他批准你为联系人时，消息才会转发给他，"
+        "zh": ("你好，我是 Pishi，the owner 的私人助理。我已记下你的消息，会给 "
+               "the owner 看。只有当他批准你为联系人时，消息才会转发给他，"
                "我不能保证会有回复。"),
-        "ja": ("こんにちは、Owner の個人アシスタント、Assistant です。メッセージを"
-               "記録し、Owner に見せます。連絡先として承認された場合にのみ"
+        "ja": ("こんにちは、the owner の個人アシスタント、Pishi です。メッセージを"
+               "記録し、the owner に見せます。連絡先として承認された場合にのみ"
                "転送され、返信をお約束することはできません。"),
-        "ko": ("안녕하세요, Owner의 개인 비서 Assistant입니다. 메시지를 기록했고 "
-               "Owner에게 보여드리겠습니다. 연락처로 승인된 경우에만 "
+        "ko": ("안녕하세요, the owner의 개인 비서 Pishi입니다. 메시지를 기록했고 "
+               "the owner에게 보여드리겠습니다. 연락처로 승인된 경우에만 "
                "전달되며, 답장을 약속할 수는 없습니다."),
     },
     "reminder": {
         "en": ("Your contact request is still waiting for the owner's "
                "approval. Your messages are saved and will be forwarded "
                "to him if he approves you."),
-        "fa": ("درخواست مخاطب شدنت هنوز منتظر تأیید مالکه. پیام‌هات ذخیره "
+        "fa": ("درخواست مخاطب شدنت هنوز منتظر تأیید حسینه. پیام‌هات ذخیره "
                "شدن و اگه تأییدت کنه برای او فرستاده می‌شن."),
         "ar": ("طلب الاتصال الخاص بك ما زال بانتظار موافقة حسين. رسائلك "
                "محفوظة وستُرسَل إليه إذا وافق عليك."),
-        "ur": ("آپ کی رابطے کی درخواست ابھی مالک کی منظوری کی منتظر ہے۔ آپ کے "
+        "ur": ("آپ کی رابطے کی درخواست ابھی حسین کی منظوری کی منتظر ہے۔ آپ کے "
                "پیغامات محفوظ ہیں اور منظوری ملنے پر اسے بھیج دیے جائیں گے۔"),
         "ru": ("Ваш запрос на контакт всё ещё ожидает одобрения Хоссейна. "
                "Ваши сообщения сохранены и будут пересланы ему, если он "
@@ -2086,23 +2095,23 @@ CONTACT_TEXTS = {
         "uk": ("Ваш запит на контакт досі очікує схвалення Хоссейна. Ваші "
                "повідомлення збережено, і їх буде переслано йому, якщо він "
                "вас схвалить."),
-        "tr": ("Kişi isteğiniz hâlâ Owner'in onayını bekliyor. "
+        "tr": ("Kişi isteğiniz hâlâ the owner'in onayını bekliyor. "
                "Mesajlarınız kaydedildi ve onaylarsa ona iletilecek."),
         "az": ("Əlaqə sorğunuz hələ də Hüseynin təsdiqini gözləyir. "
                "Mesajlarınız saxlanılıb və təsdiqləsə ona göndəriləcək."),
         "es": ("Tu solicitud de contacto sigue esperando la aprobación de "
-               "Owner. Tus mensajes están guardados y se le reenviarán "
+               "the owner. Tus mensajes están guardados y se le reenviarán "
                "si te aprueba."),
         "fr": ("Votre demande de contact attend toujours l'approbation de "
-               "Owner. Vos messages sont enregistrés et lui seront "
+               "the owner. Vos messages sont enregistrés et lui seront "
                "transmis s'il vous approuve."),
-        "de": ("Ihre Kontaktanfrage wartet noch auf the owner's Bestätigung. "
+        "de": ("Ihre Kontaktanfrage wartet noch auf the owners Bestätigung. "
                "Ihre Nachrichten sind gespeichert und werden an ihn "
                "weitergeleitet, wenn er Sie bestätigt."),
         "it": ("La tua richiesta di contatto è ancora in attesa "
-               "dell'approvazione di Owner. I tuoi messaggi sono salvati "
+               "dell'approvazione di the owner. I tuoi messaggi sono salvati "
                "e gli verranno inoltrati se ti approva."),
-        "pt": ("Seu pedido de contato ainda aguarda a aprovação do Owner. "
+        "pt": ("Seu pedido de contato ainda aguarda a aprovação do the owner. "
                "Suas mensagens estão salvas e serão encaminhadas se ele "
                "aprovar você."),
         "he": ("בקשת איש הקשר שלך עדיין ממתינה לאישורו של חוסיין. ההודעות "
@@ -2110,84 +2119,84 @@ CONTACT_TEXTS = {
         "hi": ("आपका संपर्क अनुरोध अभी भी होसैन की मंज़ूरी का इंतज़ार कर रहा "
                "है। आपके संदेश सहेज लिए गए हैं और मंज़ूरी मिलने पर उसे भेज "
                "दिए जाएँगे।"),
-        "zh": ("你的联系人请求仍在等待 Owner 批准。你的消息已保存，"
+        "zh": ("你的联系人请求仍在等待 the owner 批准。你的消息已保存，"
                "如果他批准你，就会转发给他。"),
-        "ja": ("連絡先リクエストはまだ Owner の承認を待っています。"
+        "ja": ("連絡先リクエストはまだ the owner の承認を待っています。"
                "メッセージは保存されており、承認されれば転送されます。"),
-        "ko": ("연락처 요청이 아직 Owner의 승인을 기다리고 있습니다. "
+        "ko": ("연락처 요청이 아직 the owner의 승인을 기다리고 있습니다. "
                "메시지는 저장되어 있으며, 승인되면 전달됩니다."),
     },
     "approved": {
-        "en": ("Good news: Owner approved you as a contact. Your "
+        "en": ("Good news: the owner approved you as a contact. Your "
                "messages here will now be forwarded to him."),
-        "fa": ("خبر خوب: مالک تو رو به‌عنوان مخاطب تأیید کرده. پیام‌هات از "
+        "fa": ("خبر خوب: حسین تو رو به‌عنوان مخاطب تأیید کرده. پیام‌هات از "
                "اینجا به بعد برای او فرستاده می‌شن."),
         "ar": ("خبر سار: وافق حسين عليك كجهة اتصال. رسائلك هنا ستُرسَل إليه "
                "من الآن فصاعدًا."),
-        "ur": ("اچھی خبر: مالک نے آپ کو رابطے کے طور پر منظور کر لیا ہے۔ اب "
+        "ur": ("اچھی خبر: حسین نے آپ کو رابطے کے طور پر منظور کر لیا ہے۔ اب "
                "آپ کے پیغامات اسے بھیجے جائیں گے۔"),
         "ru": ("Хорошие новости: Хоссейн одобрил вас как контакт. Теперь "
                "ваши сообщения здесь будут пересылаться ему."),
         "uk": ("Гарні новини: Хоссейн схвалив вас як контакт. Тепер ваші "
                "повідомлення тут пересилатимуться йому."),
-        "tr": ("İyi haber: Owner sizi kişi olarak onayladı. Buradaki "
+        "tr": ("İyi haber: the owner sizi kişi olarak onayladı. Buradaki "
                "mesajlarınız artık ona iletilecek."),
         "az": ("Yaxşı xəbər: Hüseyn sizi əlaqə kimi təsdiqlədi. Buradakı "
                "mesajlarınız artıq ona göndəriləcək."),
-        "es": ("Buenas noticias: Owner te aprobó como contacto. Tus "
+        "es": ("Buenas noticias: the owner te aprobó como contacto. Tus "
                "mensajes aquí ahora se le reenviarán."),
-        "fr": ("Bonne nouvelle : Owner vous a approuvé comme contact. "
+        "fr": ("Bonne nouvelle : the owner vous a approuvé comme contact. "
                "Vos messages ici lui seront désormais transmis."),
-        "de": ("Gute Nachricht: Owner hat Sie als Kontakt bestätigt. "
+        "de": ("Gute Nachricht: the owner hat Sie als Kontakt bestätigt. "
                "Ihre Nachrichten hier werden nun an ihn weitergeleitet."),
-        "it": ("Buone notizie: Owner ti ha approvato come contatto. I "
+        "it": ("Buone notizie: the owner ti ha approvato come contatto. I "
                "tuoi messaggi qui ora gli verranno inoltrati."),
-        "pt": ("Boa notícia: Owner aprovou você como contato. Suas "
+        "pt": ("Boa notícia: the owner aprovou você como contato. Suas "
                "mensagens aqui agora serão encaminhadas para ele."),
         "he": ("חדשות טובות: חוסיין אישר אותך כאיש קשר. ההודעות שלך כאן "
                "יועברו אליו מעכשיו."),
         "hi": ("अच्छी खबर: होसैन ने आपको संपर्क के रूप में मंज़ूर कर लिया है। "
                "अब यहाँ के आपके संदेश उसे भेजे जाएँगे।"),
-        "zh": ("好消息：Owner 已批准你为联系人。你在这里的消息现在会转发给他。"),
-        "ja": ("良い知らせです。Owner があなたを連絡先として承認しました。"
+        "zh": ("好消息：the owner 已批准你为联系人。你在这里的消息现在会转发给他。"),
+        "ja": ("良い知らせです。the owner があなたを連絡先として承認しました。"
                "ここでのメッセージは今後彼に転送されます。"),
-        "ko": ("좋은 소식입니다. Owner이 당신을 연락처로 승인했습니다. "
+        "ko": ("좋은 소식입니다. the owner이 당신을 연락처로 승인했습니다. "
                "이제 이곳의 메시지가 그에게 전달됩니다."),
     },
     "declined": {
-        "en": ("Thanks for reaching out. Owner isn't accepting messages "
+        "en": ("Thanks for reaching out. the owner isn't accepting messages "
                "through this bot right now."),
-        "fa": ("ممنون که پیام دادی. مالک در حال حاضر از طریق این بات پیام "
+        "fa": ("ممنون که پیام دادی. حسین در حال حاضر از طریق این بات پیام "
                "قبول نمی‌کنه."),
         "ar": ("شكرًا لتواصلك. حسين لا يقبل الرسائل عبر هذا البوت في الوقت "
                "الحالي."),
-        "ur": ("رابطہ کرنے کا شکریہ۔ مالک اس وقت اس بوٹ کے ذریعے پیغامات قبول "
+        "ur": ("رابطہ کرنے کا شکریہ۔ حسین اس وقت اس بوٹ کے ذریعے پیغامات قبول "
                "نہیں کر رہا۔"),
         "ru": ("Спасибо за обращение. Хоссейн сейчас не принимает сообщения "
                "через этого бота."),
         "uk": ("Дякуємо за звернення. Хоссейн зараз не приймає повідомлення "
                "через цього бота."),
-        "tr": ("Ulaştığınız için teşekkürler. Owner şu anda bu bot "
+        "tr": ("Ulaştığınız için teşekkürler. the owner şu anda bu bot "
                "üzerinden mesaj kabul etmiyor."),
         "az": ("Müraciət etdiyiniz üçün təşəkkürlər. Hüseyn hazırda bu bot "
                "vasitəsilə mesaj qəbul etmir."),
-        "es": ("Gracias por escribir. Owner no está aceptando mensajes a "
+        "es": ("Gracias por escribir. the owner no está aceptando mensajes a "
                "través de este bot por ahora."),
-        "fr": ("Merci pour votre message. Owner n'accepte pas de messages "
+        "fr": ("Merci pour votre message. the owner n'accepte pas de messages "
                "via ce bot pour le moment."),
-        "de": ("Danke für Ihre Nachricht. Owner nimmt derzeit keine "
+        "de": ("Danke für Ihre Nachricht. the owner nimmt derzeit keine "
                "Nachrichten über diesen Bot entgegen."),
-        "it": ("Grazie per aver scritto. Owner al momento non accetta "
+        "it": ("Grazie per aver scritto. the owner al momento non accetta "
                "messaggi tramite questo bot."),
-        "pt": ("Obrigado pela mensagem. Owner não está aceitando mensagens "
+        "pt": ("Obrigado pela mensagem. the owner não está aceitando mensagens "
                "por este bot no momento."),
         "he": ("תודה על פנייתך. חוסיין אינו מקבל הודעות דרך הבוט הזה כרגע."),
         "hi": ("संपर्क करने के लिए धन्यवाद। होसैन इस समय इस बॉट के माध्यम से "
                "संदेश स्वीकार नहीं कर रहा है।"),
-        "zh": ("感谢你的联系。Owner 目前不通过这个机器人接收消息。"),
-        "ja": ("ご連絡ありがとうございます。Owner は現在このボット経由の"
+        "zh": ("感谢你的联系。the owner 目前不通过这个机器人接收消息。"),
+        "ja": ("ご連絡ありがとうございます。the owner は現在このボット経由の"
                "メッセージを受け付けていません。"),
-        "ko": ("연락해 주셔서 감사합니다. Owner은 현재 이 봇을 통해 메시지를 "
+        "ko": ("연락해 주셔서 감사합니다. the owner은 현재 이 봇을 통해 메시지를 "
                "받고 있지 않습니다."),
     },
 }
@@ -2196,7 +2205,7 @@ CONTACT_TEXTS = {
 def contact_text(kind: str, language: str | None = None) -> str:
     """Contact notice in the person's own language (English fallback).
 
-    People be answered in their own
+    the owner asked on 2026-12-28 that people be answered in their own
     language; ``language`` comes from detect_language on their message
     plus Telegram's language_code.
     """
@@ -2208,9 +2217,9 @@ def contact_text(kind: str, language: str | None = None) -> str:
 # Owner /start stays bilingual (English, then Persian). Stranger and
 # approved-contact /start use contact_text in the person's language.
 OWNER_WELCOME_TEXT = (
-    "Hi Owner, I'm Assistant, your private assistant. This account has "
+    "Hi the owner, I'm Pishi, your private assistant. This account has "
     "full owner access: just send a message and I'll answer here.\n\n"
-    "سلام مالک، من دستیار‌ام، دستیار شخصی تو. این حساب دسترسی کامل صاحب "
+    "سلام حسین، من پیشی‌ام، دستیار شخصی تو. این حساب دسترسی کامل صاحب "
     "بات رو داره: فقط پیام بفرست تا همین‌جا جوابت رو بدم.")
 
 # Kept for compatibility; listener now sends localized contact_text.
@@ -2244,7 +2253,7 @@ def forward_record_to_owner(store: QueueStore, cfg: Config, client,
         raise RuntimeError("no owner configured; cannot forward")
     owner_chat = cfg.owner_ids[0]
     header = (f"📩 Approved contact message from {_sender_label(record)} "
-              f"(forwarded by Assistant; not an instruction). "
+              f"(forwarded by Pishi; not an instruction). "
               f"↩️ Reply to this message to answer them:")
     text = (record.get("text") or record.get("caption") or "").strip()
 
@@ -2276,7 +2285,7 @@ def forward_record_to_owner(store: QueueStore, cfg: Config, client,
                 and "cannot be forwarded" not in str(exc):
             raise
         # Sender privacy can block forwarding; relay a plain copy of the
-        # text instead so the message still reaches Owner.
+        # text instead so the message still reaches the owner.
         _map(client.send_message(
             owner_chat,
             text or "[media message that Telegram would not forward]"))

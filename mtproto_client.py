@@ -107,29 +107,50 @@ def require_telethon():
     return TelegramClient
 
 
-def credentials() -> tuple[int, str]:
+def credentials(interactive: bool = False) -> tuple[int, str]:
     api_id = os.environ.get(ENV_API_ID, "").strip()
     api_hash = os.environ.get(ENV_API_HASH, "").strip()
+    if interactive and (not api_id.isdigit() or not api_hash):
+        # Owner types these in a terminal they control at connect time.
+        # They are held in memory only: never stored, printed or logged.
+        # (Secure Vault website-login entries cannot be read back by
+        # helpers, so env/prompt are the only credential routes.)
+        print("Enter api_id/api_hash from my.telegram.org "
+              "(input is not stored or logged).")
+        if not api_id.isdigit():
+            api_id = input("api_id: ").strip()
+        if not api_hash:
+            api_hash = getpass.getpass("api_hash (hidden): ").strip()
     if not api_id.isdigit() or not api_hash:
         raise MtprotoNoCredentials(
             f"Set {ENV_API_ID} and {ENV_API_HASH} in the environment from "
-            "secure storage at connect time; never put them in config files.")
+            "secure storage at connect time, or run connect interactively; "
+            "never put them in config files or chat.")
     return int(api_id), api_hash
 
 
-def make_client(config: dict):
+def make_client(config: dict, interactive: bool = False):
     require_enabled(config)
     TelegramClient = require_telethon()
-    api_id, api_hash = credentials()
+    api_id, api_hash = credentials(interactive=interactive)
     sp = session_path(config)
     sp.parent.mkdir(parents=True, exist_ok=True)
     # Telethon appends .session itself; pass the stem path.
-    return TelegramClient(str(sp.with_suffix("")), api_id, api_hash)
+    proxy = None
+    proxy_url = os.environ.get("https_proxy") or os.environ.get("HTTPS_PROXY")
+    if proxy_url:
+        from urllib.parse import urlparse
+        u = urlparse(proxy_url)
+        if u.hostname and u.port:
+            proxy = ("http", u.hostname, u.port, True,
+                     u.username, u.password)
+    return TelegramClient(str(sp.with_suffix("")), api_id, api_hash,
+                          proxy=proxy)
 
 
 async def _connect(config: dict) -> dict:
     """Interactive owner login. Only run by the owner, in person."""
-    client = make_client(config)
+    client = make_client(config, interactive=True)
     phone = os.environ.get(ENV_PHONE, "").strip() or input(
         "Phone number (international format): ").strip()
     await client.start(

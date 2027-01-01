@@ -10,8 +10,8 @@ marks the update handled/failed or a time budget expires.
 A hook or scheduled task (which has no connector credentials) only needs to
 watch the local queue/heartbeat files and wake the agent; see README.md.
 
-Nothing here handles a raw bot token: all API calls go through tg.py, which reads the token from the
-TELEGRAM_BOT_TOKEN environment variable.
+Nothing here handles a raw bot token: all API calls go through tg.py's
+surrogate-credential client.
 """
 
 from __future__ import annotations
@@ -29,7 +29,8 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-sys.path.insert(0, str(Path(__file__).resolve().parent / "connector"))
+sys.path.insert(
+    0, str(Path.home() / "workspace/custom-connectors/custom.telegram-bot/bin"))
 
 from bridge_lib import (  # noqa: E402
     CONTACT_TEXT_CAP, OWNER_WELCOME_TEXT, Config, QueueStore,
@@ -41,7 +42,6 @@ from bridge_lib import (  # noqa: E402
     relevance, revoke_contact, transcribe_file)
 import tg  # noqa: E402
 from owner_commands import BRIDGE_VERSION, OWNER_COMMANDS, OwnerCommands  # noqa: E402
-
 from gap78 import (  # noqa: E402
     KEEP_AWAKE_NOTE, MOD_COMMANDS, AmbientBuffer, Moderation,
     PairingLock, RouteStore, ShortMemory, execute_moderation,
@@ -61,7 +61,7 @@ log = logging.getLogger("tg-listener")
 INSTANT_COMMANDS = ("/start", "/help", "/status", "/cancel", "/contacts",
                     "/approve", "/decline", "/revoke", "/channels", "/post",
                     "/delete", "/screen") + OWNER_COMMANDS + MOD_COMMANDS
-HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message and I'll answer here.\n"
+HELP_TEXT = ("I'm Pishi, the owner's private assistant. Just send a message and I'll answer here.\n"
              "/start — welcome\n/help — this help\n"
              "/status — bridge and queue status\n"
              "/cancel — cancel queued requests in this chat\n"
@@ -79,6 +79,7 @@ HELP_TEXT = ("I'm Assistant, the owner's private assistant. Just send a message 
              "/lock /unlock — pause/resume bot writes\n"
              "/language en|fa · /approvals — read-only mirror\n"
              "/chats /new <name> /main — side-chat routing labels\n"
+             "/link <url> — link analysis + action buttons (owner-private)\n"
              "/summarize — reply to a message to summarize it\n"
              "/keepawake /sleep — desired mode + honest VM limits\n"
              "Group (owner, confirm-first): /warn /mute /unmute /kick "
@@ -335,6 +336,17 @@ class Listener:
         self._awaiting_post_until = 0.0
         self._awaiting_reminder_until = 0.0
         self._heartbeat_thread: threading.Thread | None = None
+        self.mirror_enabled = False  # Bale<->Telegram mirror, live only
+
+    def _mirror(self, norm):
+        if not self.mirror_enabled:
+            return
+        try:
+            sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+            import mirror as _m
+            _m.mirror(norm)
+        except Exception as exc:
+            log.warning("bale mirror failed: %s", exc)
 
     # -- one batch -------------------------------------------------------
     def process_updates(self, updates: list[dict]) -> dict:
@@ -369,7 +381,7 @@ class Listener:
                 continue
             # Inline queries were already answered in the first pass
             # above; here we only durably ingest/count them in order.
-            # Owner gets an "Ask Assistant" article result; everyone else
+            # Owner gets an "Ask Pishi" article result; everyone else
             # gets no results and a private-bot deep-link button.
             inline = update.get("inline_query")
             if isinstance(inline, dict):
@@ -381,7 +393,7 @@ class Listener:
                 counters["inline_queries"] = \
                     counters.get("inline_queries", 0) + 1
                 continue
-            # Chosen inline result: Owner tapped "Ask Assistant" in some
+            # Chosen inline result: the owner tapped "Ask Pishi" in some
             # chat — possibly one the bot is not a member of. An owner
             # chosen result with a query and inline_message_id queues as
             # inline_question; the worker answers by EDITING that inline
@@ -420,7 +432,7 @@ class Listener:
             # cannot be edited). Just acknowledge; never queue.
             callback = update.get("callback_query")
             if isinstance(callback, dict) \
-                    and callback.get("data") == "assistant-inline-wait":
+                    and callback.get("data") == "pishi-inline-wait":
                 result = self.store.ingest(
                     update_id, None, drop_reason="inline_wait_button")
                 if result["duplicate"]:
@@ -429,7 +441,7 @@ class Listener:
                 counters["dropped"] += 1
                 try:
                     self.client.answer_callback_query(
-                        callback.get("id"), "🐱 Assistant is thinking…")
+                        callback.get("id"), "🐱 Pishi is thinking…")
                 except Exception as exc:
                     log.warning("answerCallbackQuery failed: %s", exc)
                 continue
@@ -487,6 +499,44 @@ class Listener:
                 self._handle_export_callback(callback, cfg)
                 continue
             if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith("mirror_link:"):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="mirror_link_button")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                self._handle_mirror_link_callback(callback, cfg)
+                continue
+            if isinstance(callback, dict) and str(
+                    callback.get("data") or "").startswith("files:"):
+                result = self.store.ingest(
+                    update_id, None, drop_reason="files_button")
+                if result["duplicate"]:
+                    counters["duplicates"] += 1
+                    continue
+                counters["commands"] += 1
+                try:
+                    sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+                    import files_index as _FI
+                    _cmsg = callback.get("message") or {}
+                    _fr = _FI.handle_callback(
+                        "telegram", (callback.get("from") or {}).get("id"),
+                        callback.get("data") or "",
+                        chat_id=(_cmsg.get("chat") or {}).get("id"))
+                    if _fr:
+                        _ft, _fm, _ftoast = _fr
+                        try: self.client.answer_callback_query(callback.get("id"), _ftoast)
+                        except Exception: pass
+                        if _ft:
+                            self.client.edit_message_text(
+                                _ft, chat_id=(_cmsg.get("chat") or {}).get("id"),
+                                message_id=_cmsg.get("message_id"), rich=False,
+                                buttons=(_fm or {}).get("inline_keyboard") or [])
+                except Exception:
+                    pass
+                continue
+            if isinstance(callback, dict) and str(
                     callback.get("data") or "").startswith(
                         ("pishi:ui:", "pishi:contact:", "pishi:access:",
                          "pishi:rem:", "pishi:limit:", "pishi:music:")):
@@ -521,10 +571,21 @@ class Listener:
             # Channel posts (bot is a channel admin): discovery only,
             # except allowlisted music channels (music_channel_ids in
             # local.json), whose audio metadata is appended to
-            # state/channel_songs.jsonl for later matching (e.g. Spotify).
+            # state/channel_songs.jsonl for later Spotify matching.
             # Never queue/wake/reply — a busy channel must not burn
             # agent tokens. Bot API gives no channel history; only new
             # posts arrive here.
+            edited = update.get("edited_message") or update.get("edited_channel_post")
+            if isinstance(edited, dict):
+                result = self.store.ingest(update_id, None, drop_reason="edited_mirror_sync")
+                if not result["duplicate"] and self.mirror_enabled:
+                    try:
+                        sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+                        import mirror as _m
+                        _m.sync_edit(_m.normalize("telegram", edited, update_id))
+                    except Exception:
+                        pass
+                continue
             channel_post = update.get("channel_post")
             if isinstance(channel_post, dict):
                 result = self.store.ingest(
@@ -532,6 +593,12 @@ class Listener:
                 if result["duplicate"]:
                     counters["duplicates"] += 1
                     continue
+                try:
+                    sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+                    import mirror as _m
+                    self._mirror(_m.normalize("telegram", channel_post, update_id))
+                except Exception:
+                    pass
                 self.store.record_channel_post(channel_post)
                 counters["channel_posts"] += 1
                 song = self.store.record_channel_song(
@@ -563,11 +630,51 @@ class Listener:
                              else "dropped"] += 1
                 continue
             record = normalize_update(update)
+            if record is not None and not self.store.is_seen(update_id):
+                try:
+                    sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+                    import mirror as _m
+                    self._mirror(_m.record_to_norm("telegram", record))
+                except Exception:
+                    pass
             if record is None:
                 result = self.store.ingest(update_id, None,
                                            drop_reason="no_message")
                 counters["dropped" if not result["duplicate"]
                          else "duplicates"] += 1
+                continue
+            # Bale bridge /link /unlink (owner private, instant)
+            if (self.mirror_enabled and record.get("chat_type") == "private"
+                    and record.get("from_id") in cfg.owner_ids
+                    and (record.get("text") or "").strip().lower().split("@")[0]
+                    .split()[0:1] and (record.get("text") or "").strip()
+                    .lower().split()[0].split("@")[0] in ("/link", "/unlink", "/mirror", "/download", "/files")):
+                result = self.store.ingest(update_id, None,
+                                           drop_reason="instant_command/bale_link")
+                if not result["duplicate"]:
+                    try:
+                        sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+                        import features as _f
+                        reply = _f.handle_command("telegram", record.get("from_id"),
+                                                  record.get("text") or "")
+                        if reply:
+                            _cmd = (record.get("text") or "").strip().lower().split()[0].split("@")[0]
+                            if _cmd == "/files":
+                                import files_index as _FI
+                                _t, _mk = _FI.list_view()
+                                self.client.send_message(
+                                    record.get("chat_id"), _t, rich=False,
+                                    buttons=(_mk or {}).get("inline_keyboard"))
+                            elif _cmd == "/mirror":
+                                _t, _mk = _f.mirror_menu()
+                                self.client.send_message(
+                                    record.get("chat_id"), reply, rich=False,
+                                    buttons=(_mk or {}).get("inline_keyboard"))
+                            else:
+                                self.client.send_message(record.get("chat_id"), reply)
+                    except Exception:
+                        pass
+                counters["commands"] += 1
                 continue
             # Bot-to-bot task board (batch 8, opt-in): [AGENT-TASK]
             # from another bot in an ALLOWLISTED group queues as a
@@ -864,7 +971,6 @@ class Listener:
                         record["kind"] = "link_analysis"
                         record["link_analysis"] = _link
                         record["urls"] = _link["urls"]
-
                 # Side-chat routing label + rotation/short memory +
                 # ambient context (batches 7+8).
                 _routes = RouteStore(self.store.dir)
@@ -896,7 +1002,6 @@ class Listener:
                         self.store.dir,
                         max_items=getattr(cfg, "ambient_buffer_max", 50),
                     ).recent(record.get("chat_id"))
-
                 if reason in ("contact_request", "contact_pending",
                               "approved_contact"):
                     # Third-party content: never downloaded/inspected by
@@ -947,7 +1052,6 @@ class Listener:
                 counters["duplicates" if result["duplicate"] else "dropped"] += 1
         return counters
 
-
     def _relay_owner_reply(self, record: dict, relay: dict,
                            cfg: Config) -> None:
         """Send the owner's reply to the approved contact it answers."""
@@ -974,8 +1078,8 @@ class Listener:
                 self.client.forward_message(
                     contact_id, owner_chat, record.get("message_id"))
             elif text:
-                prefix = "مالک" if any("\u0600" <= ch <= "\u06ff"
-                                       for ch in text) else "Owner"
+                prefix = "حسین" if any("\u0600" <= ch <= "\u06ff"
+                                       for ch in text) else "the owner"
                 self.client.send_message(
                     contact_id, f"{prefix}: {text}",
                     reply_to_message_id=relay.get("contact_message_id"))
@@ -1044,7 +1148,7 @@ class Listener:
                     f"⏱ آپتایم: {int(time.time() - self.started_at)} ثانیه")
             return text, [[b("🔄 تازه‌سازی", "pishi:ui:status")], back]
         if name == "help":
-            text = ("❓ راهنمای دستیار 🐱\n"
+            text = ("❓ راهنمای پیشی 🐱\n"
                     "━━━━━━━━━━\n"
                     "💬 فقط پیام بفرست؛ همین‌جا جواب می‌دم.\n"
                     "👀 یعنی پیامت رو دیدم و دارم روش کار می‌کنم.\n"
@@ -1079,7 +1183,7 @@ class Listener:
             contacts = self.store.list_contacts()
             chat_ids = set(getattr(cfg, "chat_contact_ids", []) or []) \
                 if cfg else set()
-            lines = ["🔑 دسترسی گفتگو با دستیار", "━━━━━━━━━━",
+            lines = ["🔑 دسترسی گفتگو با پیشی", "━━━━━━━━━━",
                      "به هر کی دسترسی بدی، مستقیم با من صحبت می‌کنه؛",
                      "جواب‌های معمولی می‌گیره، بدون اطلاعات شخصی تو",
                      "و بدون اجازهٔ کار حساس. 👇"]
@@ -1087,7 +1191,7 @@ class Listener:
             if not contacts:
                 lines.append("")
                 lines.append("هنوز کسی به ربات پیام نداده. ازش بخواه")
-                lines.append("به @your_bot_username پیام بده تا اینجا بیاد.")
+                lines.append("به @YourBot پیام بده تا اینجا بیاد.")
             for entry in contacts[:10]:
                 label = entry.get("name") or "ناشناس"
                 if entry.get("username"):
@@ -1175,7 +1279,7 @@ class Listener:
                     "لغو بشن؟"), [
                 [b("✅ بله، لغو کن", "pishi:ui:cancel_yes"),
                  b("↩️ نه، برگرد", "pishi:ui:main")]]
-        text = ("🐱 سلام مالک! من دستیار‌ام ✨\n"
+        text = ("🐱 سلام حسین! من پیشی‌ام ✨\n"
                 "━━━━━━━━━━\n"
                 "💬 هر کاری داشتی همین‌جا بگو، یا از منوی زیر انتخاب کن:")
         return text, [
@@ -1187,6 +1291,52 @@ class Listener:
              b("⏰ یادآوری‌ها", "pishi:ui:reminders")],
             [b("🔑 دسترسی گفتگو", "pishi:ui:access"),
              b("⛔ لغو صف", "pishi:ui:cancel")]]
+
+    def _handle_mirror_link_callback(self, callback, cfg):
+        """mirror_link:ok/no:<id> — confirm/decline a channel/group link
+        the owner sent to his 2nd account. Owner-private only; first
+        decision (Bale or Telegram) wins, other side edited to result."""
+        sender = callback.get("from") or {}
+        message = callback.get("message") or {}
+        chat = message.get("chat") or {}
+        if (sender.get("id") not in cfg.owner_ids or sender.get("is_bot")
+                or chat.get("type") != "private"):
+            return
+        try:
+            sys.path.insert(0, str(Path.home() / "workspace/bale-bridge"))
+            import pending_links as P
+            parsed = P.parse_callback(str(callback.get("data") or ""))
+            if not parsed:
+                return
+            approve, pid = parsed
+            record, text = P.decide(pid, approve)
+            try:
+                self.client.answer_callback_query(
+                    callback.get("id"),
+                    "✅ میرور شد" if approve and record else "انجام شد")
+            except Exception:
+                pass
+            try:
+                self.client.edit_message_text(
+                    text, chat_id=chat.get("id"),
+                    message_id=message.get("message_id"),
+                    buttons=[], rich=False)
+            except Exception:
+                self.client.send_message(chat.get("id"), text, rich=False)
+            if record and record.get("bale_msg_id"):
+                try:
+                    import importlib.util
+                    p = (Path.home() / "workspace/custom-connectors/"
+                         "custom.bale-bot/bin/bale.py")
+                    spec = importlib.util.spec_from_file_location("bale_lw", p)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    mod.BaleClient().edit_message(
+                        333333333, record["bale_msg_id"], text)
+                except Exception:
+                    pass
+        except Exception as exc:
+            log.warning("mirror link callback failed: %s", exc)
 
     def _handle_ui_callback(self, callback, cfg):
         sender = callback.get("from") or {}
@@ -1265,7 +1415,7 @@ class Listener:
                     try:
                         self.client.send_message(
                             user_id,
-                            "🐱 سلام! من دستیار‌ام. مالک بهت دسترسی گفتگو "
+                            "🐱 سلام! من پیشی‌ام. حسین بهت دسترسی گفتگو "
                             "داد؛ از حالا می‌تونی مستقیم باهام صحبت کنی ✨")
                     except Exception:
                         pass
@@ -1771,7 +1921,6 @@ class Listener:
             except Exception:
                 pass
 
-
     # -- quick actions / reminders / limits ---------------------------
     QUICK_PROMPTS = {
         "news": "📰 خلاصهٔ مهم‌ترین خبرهای امروز رو کوتاه و فارسی بگو.",
@@ -1925,7 +2074,7 @@ class Listener:
                 self.client.send_message(
                     record.get("chat_id"),
                     "🐱 دسترسی گفتگوت تموم شده. اگه لازمش داری به "
-                    "مالک بگو دوباره فعالش کنه.")
+                    "حسین بگو دوباره فعالش کنه.")
             except Exception:
                 pass
             return "chat_access_expired"
@@ -1966,7 +2115,7 @@ class Listener:
                  sender.get("id"), len(query))
         try:
             if sender.get("id") in cfg.owner_ids and not sender.get("is_bot"):
-                # Sending the result posts "Assistant, <query>" as Owner in
+                # Sending the result posts "Pishi, <query>" as the owner in
                 # that chat. With inline feedback enabled, the resulting
                 # chosen_inline_result queues an inline_question and the
                 # answer is edited into that message — works in ANY
@@ -1975,26 +2124,43 @@ class Listener:
                 # inline_message_id to chosen results whose message has
                 # one. The worker removes the button when it edits in
                 # the answer. In private/allowlisted chats the visible
-                # "Assistant, ..." message also queues normally; the worker
+                # "Pishi, ..." message also queues normally; the worker
                 # suppresses the duplicate edit in that case.
-                text = f"Assistant, {query}" if query else "Assistant, hello"
-                title = f"Ask Assistant: {query}" if query else "Ask Assistant"
+                text = f"Pishi, {query}" if query else "Pishi, hello"
+                title = f"Ask Pishi: {query}" if query else "Ask Pishi"
                 if len(title) > 80:
                     title = title[:79] + "…"
-                results = [{
-                    "type": "article",
-                    "id": "ask-assistant",
-                    "title": title,
-                    "description": ("Assistant answers by editing this "
-                                    "message — works in any chat"),
-                    "input_message_content": {
-                        "message_text": text[:4096]},
-                    "reply_markup": {"inline_keyboard": [[{
-                        "text": "🐱 Assistant is thinking…",
-                        "callback_data": "assistant-inline-wait"}]]},
-                }]
-                self.client.answer_inline_query(
-                    inline["id"], results, cache_time=0, is_personal=True)
+                # Rich content everywhere (Bot API 10.5): the posted
+                # placeholder and the edited-in answer are both Rich
+                # Messages. If Telegram rejects the rich content, retry
+                # once with plain message_text so inline never breaks.
+                def _result(content):
+                    return [{
+                        "type": "article",
+                        "id": "ask-pishi",
+                        "title": title,
+                        "description": ("Pishi answers by editing this "
+                                        "message — works in any chat"),
+                        "input_message_content": content,
+                        "reply_markup": {"inline_keyboard": [[{
+                            "text": "🐱 Pishi is thinking…",
+                            "callback_data": "pishi-inline-wait"}]]},
+                    }]
+                try:
+                    self.client.answer_inline_query(
+                        inline["id"],
+                        _result({"rich_message":
+                                 tg.rich_input(text[:32768])}),
+                        cache_time=0, is_personal=True)
+                except tg.RateLimitError:
+                    raise
+                except tg.TelegramError as exc:
+                    if exc.error_code is None:
+                        raise
+                    self.client.answer_inline_query(
+                        inline["id"],
+                        _result({"message_text": text[:4096]}),
+                        cache_time=0, is_personal=True)
             else:
                 # Current Bot API: switch_pm_* was replaced by an
                 # InlineQueryResultsButton with a start_parameter that
@@ -2003,7 +2169,7 @@ class Listener:
                 # beyond /setinline itself.
                 self.client.answer_inline_query(
                     inline["id"], [], cache_time=0, is_personal=True,
-                    button={"text": "Private bot — message Assistant",
+                    button={"text": "Private bot — message Pishi",
                             "start_parameter": "start"})
             log.info("inline query answered sender=%s ok latency_ms=%d",
                      sender.get("id"),
@@ -2256,7 +2422,7 @@ class Listener:
         offset = self.store.offset()
         updates = self.client.get_updates(
             offset=offset, timeout=cfg.poll_timeout,
-            allowed_updates=["message", "callback_query", "channel_post",
+            allowed_updates=["message", "edited_message", "edited_channel_post", "callback_query", "channel_post",
                              "inline_query", "chosen_inline_result",
                              "guest_message", "poll", "poll_answer",
                              "message_reaction",
@@ -2377,16 +2543,7 @@ def _acquire_single_instance(state_dir: Path):
     return fd
 
 
-CONTACT_BANNER = (
-    "Telegram Assistant Bridge — built for Muse users. "
-    "Questions or want to connect with the author? "
-    "Telegram: @HosseinsMusetgbot · Email: pishiishere@muse.ai "
-    "(no telemetry; this notice is printed locally only)"
-)
-
-
 def main(argv: list[str] | None = None) -> int:
-    print(CONTACT_BANNER, flush=True)
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--config", type=Path)
     parser.add_argument("--second-bot", action="store_true",
@@ -2429,6 +2586,7 @@ def main(argv: list[str] | None = None) -> int:
                           max_seconds=cfg.typing_max_seconds)
     listener = Listener(client, store, load_config, typing=typing,
                         status=status)
+    listener.mirror_enabled = not args.second_bot
 
     def _handle_signal(signum, _frame):
         log.info("signal %s received", signum)
