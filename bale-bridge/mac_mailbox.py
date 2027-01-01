@@ -44,6 +44,8 @@ from __future__ import annotations
 import base64, json, os, threading, time, zlib
 from pathlib import Path
 
+from bale_util import load_json, save_json
+
 ROOT = Path(__file__).resolve().parent
 STATE = ROOT / "state"
 OUTBOX = STATE / "mac_outbox.json"
@@ -55,19 +57,12 @@ DESC_LIMIT = 500
 
 
 def _load():
-    try:
-        d = json.loads(OUTBOX.read_text())
-        return d if isinstance(d, dict) else {"seq": 0, "items": []}
-    except Exception:
-        return {"seq": 0, "items": []}
+    d = load_json(OUTBOX, None)
+    return d if isinstance(d, dict) else {"seq": 0, "items": []}
 
 
 def _save(d):
-    OUTBOX.parent.mkdir(parents=True, exist_ok=True)
-    tmp = OUTBOX.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d, ensure_ascii=False))
-    os.chmod(tmp, 0o600)
-    tmp.replace(OUTBOX)
+    save_json(OUTBOX, d)
 
 
 def encode_item(item):
@@ -216,6 +211,15 @@ def _download_retry(client, file_id, name):
 
 
 def _tg_client():
+    # Root-cause guard for the repeating "big.pdf ❌" spam: a test
+    # that redirected STATE to a temp dir but forgot to fake the
+    # Telegram client sent a real progress/final message to Hossein
+    # on EVERY suite run (fresh temp dedupe state each time, so the
+    # final-message dedupe could never match). Redirected STATE
+    # means test/staging: never construct the real client there.
+    if Path(STATE).resolve() != (ROOT / "state").resolve():
+        raise RuntimeError("real Telegram client refused: STATE "
+                           "redirected (test/staging); inject tg_client")
     import importlib.util
     p = (Path.home() / "workspace/custom-connectors"
          / "custom.telegram-bot/bin/tg.py")
@@ -705,11 +709,7 @@ def _send_state_save(d):
     for rid in [r for r, v in reqs.items()
                 if not v.get("done") and now - v.get("ts", now) > 3600]:
         reqs.pop(rid, None)
-    STATE.mkdir(parents=True, exist_ok=True)
-    tmp = SEND_STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d))
-    tmp.chmod(0o600)
-    tmp.replace(SEND_STATE)
+    save_json(SEND_STATE, d)
 
 
 class _SendFileLock:
@@ -866,6 +866,19 @@ def poll_inbox(client):
             action = "key"
         except Exception:
             action = "key-bad"
+        _clear_short_if(client, short)
+        return action
+    if short.startswith("PISHIPUB:"):
+        # Mandatory mirror encryption identity: salt + X25519 public key
+        # only. Private key is derived client-side from token+salt and
+        # is never sent to the server.
+        import mirror_crypto as _MC
+        try:
+            salt_b64, pub_b64 = short[len("PISHIPUB:"):].strip().split(":", 1)
+            _MC.register_peer(salt_b64, pub_b64)
+            action = "pubkey"
+        except Exception:
+            action = "pubkey-bad"
         _clear_short_if(client, short)
         return action
     if short.startswith("PISHICODE:"):
