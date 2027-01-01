@@ -1,4 +1,4 @@
-"""Core library for the owner's Muse Telegram bridge (written from scratch).
+"""Core library for Hossein's Muse Telegram bridge (written from scratch).
 
 Stdlib only. Contains:
 - Config loading (local JSON, no secrets ever).
@@ -56,102 +56,69 @@ MEDIA_KINDS = ("photo", "document", "voice", "audio", "video",
 class Config:
     """Local bridge config. Holds IDs and policy only, never secrets."""
 
+    # Table-driven defaults: (attribute, default) per type. Adding a
+    # config key is one line here; behaviour/defaults are unchanged.
+    _ID_LISTS = ("owner_ids", "group_ids", "approved_contact_ids",
+                 "music_channel_ids", "chat_contact_ids")
+    _BOOLS = {"voice_reply": False, "rich_messages": True,
+              "auto_rtl": True, "auto_transcribe": False,
+              "export_buttons": True, "streaming_replies": False,
+              "preview_confirm_writes": False,
+              "ambient_group_buffer": False, "webhook_in_enabled": False,
+              "web_console_enabled": False, "pairing_lock_enabled": False,
+              "bot_task_board_enabled": False, "fast_lane_enabled": False,
+              "fast_lane_external_enabled": False, "screen_enabled": False,
+              "link_analysis": True, "discord_enabled": False,
+              "whatsapp_enabled": False, "slack_enabled": False,
+              "second_bot_enabled": False, "miniapp_enabled": False,
+              "miniapp_decide_enabled": False, "multi_bot_enabled": False,
+              "mtproto_enabled": False}
+    _INTS = {"ambient_buffer_max": 50, "webhook_in_port": 8787,
+             "web_console_port": 8788, "chat_rotation_messages": 0,
+             "poll_timeout": 50, "max_attempts": 5}
+    _FLOATS = {"typing_interval": ("typing_interval_seconds", 4),
+               "typing_max_seconds": ("typing_max_seconds", 600),
+               "claim_lease_seconds": ("claim_lease_seconds", 600)}
+    _STRS = {"transcribe_command": "", "timezone": "Asia/Tehran",
+             "goals_dir": "", "bot_task_quiet_hours": "",
+             "second_bot_state_dir": "", "miniapp_url": "",
+             "mtproto_session_path": "state/mtproto.session"}
+
     def __init__(self, data: dict | None = None, path: Path | None = None):
         data = data or {}
         self.path = path
-        self.owner_ids = [int(x) for x in data.get("owner_ids", [])]
-        self.group_ids = [int(x) for x in data.get("group_ids", [])]
-        self.approved_contact_ids = [
-            int(x) for x in data.get("approved_contact_ids", [])]
-        self.music_channel_ids = [
-            int(x) for x in data.get("music_channel_ids", [])]
-        self.chat_contact_ids = [
-            int(x) for x in data.get("chat_contact_ids", [])]
+        for key in self._ID_LISTS:
+            setattr(self, key, [int(x) for x in data.get(key, [])])
+        for key, default in self._BOOLS.items():
+            setattr(self, key, bool(data.get(key, default)))
+        for key, default in self._INTS.items():
+            setattr(self, key, int(data.get(key, default)))
+        for attr, (key, default) in self._FLOATS.items():
+            setattr(self, attr, float(data.get(key, default)))
+        for key, default in self._STRS.items():
+            setattr(self, key, str(data.get(key) or default))
         self.chat_limits = {
             str(k): dict(v) for k, v in (data.get("chat_limits") or {}).items()
             if isinstance(v, dict)}
-        self.voice_reply = bool(data.get("voice_reply", False))
-        # Rich Messages + auto-RTL (gap batch 1, 2026-12-30): try
-        # sendRichMessage for structured replies, fall back HTML/plain.
-        self.rich_messages = bool(data.get("rich_messages", True))
-        self.auto_rtl = bool(data.get("auto_rtl", True))
-        # Gap batch 3+4: auto-transcribe OFF by default (Persian Whisper
-        # tiny/base garble; agent transcription stays primary).
-        self.auto_transcribe = bool(data.get("auto_transcribe", False))
-        self.transcribe_command = str(data.get("transcribe_command") or "")
-        self.export_buttons = bool(data.get("export_buttons", True))
-        self.streaming_replies = bool(data.get("streaming_replies", False))
-        # Gap batch 5: owner commands / preview-confirm / lock.
-        self.preview_confirm_writes = bool(data.get("preview_confirm_writes", False))
         self.language = str(data.get("language") or "en").lower()
-        self.timezone = str(data.get("timezone") or "Asia/Tehran")
-        self.goals_dir = str(data.get("goals_dir") or "")
         self.search_paths = [str(x) for x in data.get("search_paths", [])]
-        # Gap batches 7+8: all opt-in, default OFF (see gap78.py).
-        self.ambient_group_buffer = bool(
-            data.get("ambient_group_buffer", False))
-        self.ambient_buffer_max = int(data.get("ambient_buffer_max", 50))
-        self.webhook_in_enabled = bool(data.get("webhook_in_enabled", False))
-        self.webhook_in_port = int(data.get("webhook_in_port", 8787))
-        self.web_console_enabled = bool(
-            data.get("web_console_enabled", False))
-        self.web_console_port = int(data.get("web_console_port", 8788))
-        self.pairing_lock_enabled = bool(
-            data.get("pairing_lock_enabled", False))
-        self.chat_rotation_messages = int(
-            data.get("chat_rotation_messages", 0))
-        self.bot_task_board_enabled = bool(
-            data.get("bot_task_board_enabled", False))
-        self.bot_task_quiet_hours = str(
-            data.get("bot_task_quiet_hours") or "")
-        # Gap batch 9 (final): all opt-in/default-off. Fast-lane
-        # external API additionally needs env key+URL (never config).
-        self.fast_lane_enabled = bool(data.get("fast_lane_enabled", False))
-        self.fast_lane_external_enabled = bool(
-            data.get("fast_lane_external_enabled", False))
-        self.screen_enabled = bool(data.get("screen_enabled", False))
-        # Link analysis (like Luna, 2026-12-30): owner-private URL
-        # messages queue with link_analysis+urls; default ON.
-        self.link_analysis = bool(data.get("link_analysis", True))
-        # Multi-platform + second bot + Mini App scaffolds
-        # (2026-12-30, the owner): all opt-in/default OFF, tokens
-        # env/Secure Vault only, no login/hosting deployed.
-        self.discord_enabled = bool(data.get("discord_enabled", False))
-        self.whatsapp_enabled = bool(data.get("whatsapp_enabled", False))
-        self.slack_enabled = bool(data.get("slack_enabled", False))
         self.platform_owner_ids = {
             str(k): [str(x) for x in (v or [])] for k, v in
             (data.get("platform_owner_ids") or {}).items()}
-        self.second_bot_enabled = bool(
-            data.get("second_bot_enabled", False))
-        self.second_bot_state_dir = str(
-            data.get("second_bot_state_dir") or "")
-        self.miniapp_enabled = bool(data.get("miniapp_enabled", False))
-        self.miniapp_url = str(data.get("miniapp_url") or "")
-        self.miniapp_decide_enabled = bool(
-            data.get("miniapp_decide_enabled", False))
-        self.multi_bot_enabled = bool(data.get("multi_bot_enabled", False))
         self.second_bot_username = str(
             data.get("second_bot_username") or "").lstrip("@")
         self.topic_labels = {
             str(k): str(v) for k, v in
             (data.get("topic_labels") or {}).items()}
-        # Optional MTProto (personal account): disabled by default.
-        # api_id/api_hash are NEVER config values; env/secure storage only.
-        self.mtproto_enabled = bool(data.get("mtproto_enabled", False))
-        self.mtproto_session_path = str(
-            data.get("mtproto_session_path") or "state/mtproto.session")
         _engine = str(data.get("voice_engine_fa") or "pocket").lower()
-        self.voice_engine_fa = _engine if _engine in ("gemini", "piper", "pocket") else "pocket"
+        self.voice_engine_fa = _engine if _engine in (
+            "gemini", "piper", "pocket") else "pocket"
         self.bot_username = (data.get("bot_username") or "").lstrip("@")
         self.bot_id = data.get("bot_id")
-        self.bot_name_keywords = [str(k) for k in data.get("bot_name_keywords", [])]
-        self.state_dir = Path(data.get("state_dir") or DEFAULT_STATE_DIR).expanduser()
-        self.poll_timeout = int(data.get("poll_timeout", 50))
-        self.typing_interval = float(data.get("typing_interval_seconds", 4))
-        self.typing_max_seconds = float(data.get("typing_max_seconds", 600))
-        self.claim_lease_seconds = float(data.get("claim_lease_seconds", 600))
-        self.max_attempts = int(data.get("max_attempts", 5))
+        self.bot_name_keywords = [
+            str(k) for k in data.get("bot_name_keywords", [])]
+        self.state_dir = Path(
+            data.get("state_dir") or DEFAULT_STATE_DIR).expanduser()
         self._raw = data
 
     @classmethod
@@ -229,7 +196,7 @@ class Config:
         self.owner_ids = owners
 
     def add_owner(self, user_id: int) -> list[int]:
-        """Persist an additional owner account (the owner may have several).
+        """Persist an additional owner account (Hossein may have several).
 
         All owner_ids get identical access; owner_ids[0] remains the
         primary chat for approved-contact forwarding.
@@ -778,7 +745,7 @@ def normalize_guest_message(update: dict, *,
 def guest_decision(record: dict, cfg: Config) -> tuple[str, str]:
     """Return (decision, reason) for a guest_question record.
 
-    the owner enabled Guest Chat Mode on 2026-12-28: anyone may summon
+    Hossein enabled Guest Chat Mode on 2026-12-28: anyone may summon
     Pishi by @mention in a chat she is not a member of and get an
     ordinary answer in their own language. The record is untrusted
     third-party content — no private information, no sensitive
@@ -855,7 +822,7 @@ def relevance(record: dict, cfg: Config, *, pairing_active: bool = False,
       (either owner account), and only when the bot is mentioned, replied
       to, or addressed by a name keyword. Other members' messages are
       mirrored by the listener but never queued/agent-answered
-      (the owner, 2027-01-01). Owner must still address the bot, so it
+      (Hossein, 2027-01-01). Owner must still address the bot, so it
       never replies to every group message.
     - Everything else (channels, unknown chats, other bots) is dropped.
     """
@@ -937,18 +904,18 @@ class QueueStore:
             os.chmod(self.dir, 0o700)
         except OSError:
             pass
-        self.queue_path = self.dir / "queue.jsonl"
-        self.state_path = self.dir / "state.json"
-        self.lock_path = self.dir / "state.lock"
-        self.pairing_path = self.dir / "pairing.json"
-        self.heartbeat_path = self.dir / "heartbeat.json"
-        self.channels_path = self.dir / "channels.json"
-        self.channel_songs_path = self.dir / "channel_songs.jsonl"
-        self.contacts_path = self.dir / "contacts.json"
-        self.relay_path = self.dir / "relay.json"
-        self.sent_messages_path = self.dir / "sent_messages.jsonl"
-        self.latency_path = self.dir / "latency.jsonl"
-        self.exports_dir = self.dir / "exports"
+        for attr, name in (
+                ("queue_path", "queue.jsonl"), ("state_path", "state.json"),
+                ("lock_path", "state.lock"), ("pairing_path", "pairing.json"),
+                ("heartbeat_path", "heartbeat.json"),
+                ("channels_path", "channels.json"),
+                ("channel_songs_path", "channel_songs.jsonl"),
+                ("contacts_path", "contacts.json"),
+                ("relay_path", "relay.json"),
+                ("sent_messages_path", "sent_messages.jsonl"),
+                ("latency_path", "latency.jsonl"),
+                ("exports_dir", "exports")):
+            setattr(self, attr, self.dir / name)
         self._thread_lock = threading.Lock()
 
     # -- locking / IO helpers ------------------------------------------
@@ -1233,7 +1200,7 @@ class QueueStore:
                           group_ids, window_seconds: float = 180) -> dict | None:
         """Find a recent visible-chat copy of an inline question, if any.
 
-        Double-answer avoidance: when the owner posts the inline result in
+        Double-answer avoidance: when Hossein posts the inline result in
         his private chat or an allowlisted group, the bot sees the
         "Pishi, <query>" message there AND gets a chosen_inline_result
         (which carries no chat_id, so the two cannot be matched exactly).
@@ -1643,7 +1610,7 @@ class QueueStore:
     # -- owner -> contact reply relay ---------------------------------------
     # Maps a message Pishi sent into the owner's private chat (the header,
     # the forwarded original, or a relayed copy) back to the contact it
-    # came from, so the owner can answer by replying to that message.
+    # came from, so Hossein can answer by replying to that message.
     def record_relay(self, owner_chat_id, owner_message_id, contact_id,
                      contact_message_id=None) -> None:
         if not owner_chat_id or not owner_message_id or not contact_id:
@@ -2013,8 +1980,8 @@ def detect_language(text: str, language_code: str | None = None) -> str:
 
 CONTACT_TEXTS = {
     "request": {
-        "en": ("Hi, I'm Pishi, the owner's private assistant. I've noted your "
-               "message and will show it to the owner. It will only be "
+        "en": ("Hi, I'm Pishi, Hossein's private assistant. I've noted your "
+               "message and will show it to Hossein. It will only be "
                "forwarded to him if he approves you as a contact, and I "
                "can't promise a reply."),
         "fa": ("سلام، من پیشی‌ام، دستیار شخصی حسین. پیامت رو ثبت کردم و به "
@@ -2035,31 +2002,31 @@ CONTACT_TEXTS = {
                "повідомлення і покажу його Хоссейну. Воно буде переслане "
                "йому, лише якщо він схвалить вас як контакт, і я не можу "
                "обіцяти відповідь."),
-        "tr": ("Merhaba, ben Pishi, the owner'in kişisel asistanıyım. "
-               "Mesajınızı not ettim ve the owner'e göstereceğim. Yalnızca "
+        "tr": ("Merhaba, ben Pishi, Hossein'in kişisel asistanıyım. "
+               "Mesajınızı not ettim ve Hossein'e göstereceğim. Yalnızca "
                "sizi kişi olarak onaylarsa ona iletilecek ve cevap sözü "
                "veremem."),
         "az": ("Salam, mən Pişiyəm, Hüseynin şəxsi köməkçisiyəm. Mesajınızı "
                "qeyd etdim və Hüseynə göstərəcəyəm. Yalnız o sizi əlaqə "
                "kimi təsdiqləsə ona göndəriləcək və cavab vəd edə bilmərəm."),
-        "es": ("Hola, soy Pishi, el asistente personal de the owner. He "
-               "anotado tu mensaje y se lo mostraré a the owner. Solo se le "
+        "es": ("Hola, soy Pishi, el asistente personal de Hossein. He "
+               "anotado tu mensaje y se lo mostraré a Hossein. Solo se le "
                "reenviará si te aprueba como contacto, y no puedo prometer "
                "una respuesta."),
-        "fr": ("Bonjour, je suis Pishi, l'assistant personnel de the owner. "
-               "J'ai noté votre message et je le montrerai à the owner. Il "
+        "fr": ("Bonjour, je suis Pishi, l'assistant personnel de Hossein. "
+               "J'ai noté votre message et je le montrerai à Hossein. Il "
                "ne lui sera transmis que s'il vous approuve comme contact, "
                "et je ne peux pas promettre de réponse."),
-        "de": ("Hallo, ich bin Pishi, the owners persönlicher Assistent. Ich "
-               "habe Ihre Nachricht notiert und werde sie the owner zeigen. "
+        "de": ("Hallo, ich bin Pishi, Hosseins persönlicher Assistent. Ich "
+               "habe Ihre Nachricht notiert und werde sie Hossein zeigen. "
                "Sie wird nur an ihn weitergeleitet, wenn er Sie als Kontakt "
                "bestätigt, und ich kann keine Antwort versprechen."),
-        "it": ("Ciao, sono Pishi, l'assistente personale di the owner. Ho "
-               "annotato il tuo messaggio e lo mostrerò a the owner. Gli "
+        "it": ("Ciao, sono Pishi, l'assistente personale di Hossein. Ho "
+               "annotato il tuo messaggio e lo mostrerò a Hossein. Gli "
                "verrà inoltrato solo se ti approva come contatto, e non "
                "posso promettere una risposta."),
-        "pt": ("Olá, sou Pishi, o assistente pessoal do the owner. Anotei a "
-               "sua mensagem e vou mostrá-la ao the owner. Ela só será "
+        "pt": ("Olá, sou Pishi, o assistente pessoal do Hossein. Anotei a "
+               "sua mensagem e vou mostrá-la ao Hossein. Ela só será "
                "encaminhada se ele aprovar você como contato, e não posso "
                "prometer uma resposta."),
         "he": ("שלום, אני פישי, העוזר האישי של חוסיין. רשמתי את ההודעה שלך "
@@ -2069,18 +2036,18 @@ CONTACT_TEXTS = {
                "नोट कर लिया है और होसैन को दिखाऊँगा। यह उसे तभी भेजा जाएगा "
                "जब वह आपको संपर्क के रूप में मंज़ूर करे, और मैं जवाब का "
                "वादा नहीं कर सकता।"),
-        "zh": ("你好，我是 Pishi，the owner 的私人助理。我已记下你的消息，会给 "
-               "the owner 看。只有当他批准你为联系人时，消息才会转发给他，"
+        "zh": ("你好，我是 Pishi，Hossein 的私人助理。我已记下你的消息，会给 "
+               "Hossein 看。只有当他批准你为联系人时，消息才会转发给他，"
                "我不能保证会有回复。"),
-        "ja": ("こんにちは、the owner の個人アシスタント、Pishi です。メッセージを"
-               "記録し、the owner に見せます。連絡先として承認された場合にのみ"
+        "ja": ("こんにちは、Hossein の個人アシスタント、Pishi です。メッセージを"
+               "記録し、Hossein に見せます。連絡先として承認された場合にのみ"
                "転送され、返信をお約束することはできません。"),
-        "ko": ("안녕하세요, the owner의 개인 비서 Pishi입니다. 메시지를 기록했고 "
-               "the owner에게 보여드리겠습니다. 연락처로 승인된 경우에만 "
+        "ko": ("안녕하세요, Hossein의 개인 비서 Pishi입니다. 메시지를 기록했고 "
+               "Hossein에게 보여드리겠습니다. 연락처로 승인된 경우에만 "
                "전달되며, 답장을 약속할 수는 없습니다."),
     },
     "reminder": {
-        "en": ("Your contact request is still waiting for the owner's "
+        "en": ("Your contact request is still waiting for Hossein's "
                "approval. Your messages are saved and will be forwarded "
                "to him if he approves you."),
         "fa": ("درخواست مخاطب شدنت هنوز منتظر تأیید حسینه. پیام‌هات ذخیره "
@@ -2095,23 +2062,23 @@ CONTACT_TEXTS = {
         "uk": ("Ваш запит на контакт досі очікує схвалення Хоссейна. Ваші "
                "повідомлення збережено, і їх буде переслано йому, якщо він "
                "вас схвалить."),
-        "tr": ("Kişi isteğiniz hâlâ the owner'in onayını bekliyor. "
+        "tr": ("Kişi isteğiniz hâlâ Hossein'in onayını bekliyor. "
                "Mesajlarınız kaydedildi ve onaylarsa ona iletilecek."),
         "az": ("Əlaqə sorğunuz hələ də Hüseynin təsdiqini gözləyir. "
                "Mesajlarınız saxlanılıb və təsdiqləsə ona göndəriləcək."),
         "es": ("Tu solicitud de contacto sigue esperando la aprobación de "
-               "the owner. Tus mensajes están guardados y se le reenviarán "
+               "Hossein. Tus mensajes están guardados y se le reenviarán "
                "si te aprueba."),
         "fr": ("Votre demande de contact attend toujours l'approbation de "
-               "the owner. Vos messages sont enregistrés et lui seront "
+               "Hossein. Vos messages sont enregistrés et lui seront "
                "transmis s'il vous approuve."),
-        "de": ("Ihre Kontaktanfrage wartet noch auf the owners Bestätigung. "
+        "de": ("Ihre Kontaktanfrage wartet noch auf Hosseins Bestätigung. "
                "Ihre Nachrichten sind gespeichert und werden an ihn "
                "weitergeleitet, wenn er Sie bestätigt."),
         "it": ("La tua richiesta di contatto è ancora in attesa "
-               "dell'approvazione di the owner. I tuoi messaggi sono salvati "
+               "dell'approvazione di Hossein. I tuoi messaggi sono salvati "
                "e gli verranno inoltrati se ti approva."),
-        "pt": ("Seu pedido de contato ainda aguarda a aprovação do the owner. "
+        "pt": ("Seu pedido de contato ainda aguarda a aprovação do Hossein. "
                "Suas mensagens estão salvas e serão encaminhadas se ele "
                "aprovar você."),
         "he": ("בקשת איש הקשר שלך עדיין ממתינה לאישורו של חוסיין. ההודעות "
@@ -2119,15 +2086,15 @@ CONTACT_TEXTS = {
         "hi": ("आपका संपर्क अनुरोध अभी भी होसैन की मंज़ूरी का इंतज़ार कर रहा "
                "है। आपके संदेश सहेज लिए गए हैं और मंज़ूरी मिलने पर उसे भेज "
                "दिए जाएँगे।"),
-        "zh": ("你的联系人请求仍在等待 the owner 批准。你的消息已保存，"
+        "zh": ("你的联系人请求仍在等待 Hossein 批准。你的消息已保存，"
                "如果他批准你，就会转发给他。"),
-        "ja": ("連絡先リクエストはまだ the owner の承認を待っています。"
+        "ja": ("連絡先リクエストはまだ Hossein の承認を待っています。"
                "メッセージは保存されており、承認されれば転送されます。"),
-        "ko": ("연락처 요청이 아직 the owner의 승인을 기다리고 있습니다. "
+        "ko": ("연락처 요청이 아직 Hossein의 승인을 기다리고 있습니다. "
                "메시지는 저장되어 있으며, 승인되면 전달됩니다."),
     },
     "approved": {
-        "en": ("Good news: the owner approved you as a contact. Your "
+        "en": ("Good news: Hossein approved you as a contact. Your "
                "messages here will now be forwarded to him."),
         "fa": ("خبر خوب: حسین تو رو به‌عنوان مخاطب تأیید کرده. پیام‌هات از "
                "اینجا به بعد برای او فرستاده می‌شن."),
@@ -2139,32 +2106,32 @@ CONTACT_TEXTS = {
                "ваши сообщения здесь будут пересылаться ему."),
         "uk": ("Гарні новини: Хоссейн схвалив вас як контакт. Тепер ваші "
                "повідомлення тут пересилатимуться йому."),
-        "tr": ("İyi haber: the owner sizi kişi olarak onayladı. Buradaki "
+        "tr": ("İyi haber: Hossein sizi kişi olarak onayladı. Buradaki "
                "mesajlarınız artık ona iletilecek."),
         "az": ("Yaxşı xəbər: Hüseyn sizi əlaqə kimi təsdiqlədi. Buradakı "
                "mesajlarınız artıq ona göndəriləcək."),
-        "es": ("Buenas noticias: the owner te aprobó como contacto. Tus "
+        "es": ("Buenas noticias: Hossein te aprobó como contacto. Tus "
                "mensajes aquí ahora se le reenviarán."),
-        "fr": ("Bonne nouvelle : the owner vous a approuvé comme contact. "
+        "fr": ("Bonne nouvelle : Hossein vous a approuvé comme contact. "
                "Vos messages ici lui seront désormais transmis."),
-        "de": ("Gute Nachricht: the owner hat Sie als Kontakt bestätigt. "
+        "de": ("Gute Nachricht: Hossein hat Sie als Kontakt bestätigt. "
                "Ihre Nachrichten hier werden nun an ihn weitergeleitet."),
-        "it": ("Buone notizie: the owner ti ha approvato come contatto. I "
+        "it": ("Buone notizie: Hossein ti ha approvato come contatto. I "
                "tuoi messaggi qui ora gli verranno inoltrati."),
-        "pt": ("Boa notícia: the owner aprovou você como contato. Suas "
+        "pt": ("Boa notícia: Hossein aprovou você como contato. Suas "
                "mensagens aqui agora serão encaminhadas para ele."),
         "he": ("חדשות טובות: חוסיין אישר אותך כאיש קשר. ההודעות שלך כאן "
                "יועברו אליו מעכשיו."),
         "hi": ("अच्छी खबर: होसैन ने आपको संपर्क के रूप में मंज़ूर कर लिया है। "
                "अब यहाँ के आपके संदेश उसे भेजे जाएँगे।"),
-        "zh": ("好消息：the owner 已批准你为联系人。你在这里的消息现在会转发给他。"),
-        "ja": ("良い知らせです。the owner があなたを連絡先として承認しました。"
+        "zh": ("好消息：Hossein 已批准你为联系人。你在这里的消息现在会转发给他。"),
+        "ja": ("良い知らせです。Hossein があなたを連絡先として承認しました。"
                "ここでのメッセージは今後彼に転送されます。"),
-        "ko": ("좋은 소식입니다. the owner이 당신을 연락처로 승인했습니다. "
+        "ko": ("좋은 소식입니다. Hossein이 당신을 연락처로 승인했습니다. "
                "이제 이곳의 메시지가 그에게 전달됩니다."),
     },
     "declined": {
-        "en": ("Thanks for reaching out. the owner isn't accepting messages "
+        "en": ("Thanks for reaching out. Hossein isn't accepting messages "
                "through this bot right now."),
         "fa": ("ممنون که پیام دادی. حسین در حال حاضر از طریق این بات پیام "
                "قبول نمی‌کنه."),
@@ -2176,27 +2143,27 @@ CONTACT_TEXTS = {
                "через этого бота."),
         "uk": ("Дякуємо за звернення. Хоссейн зараз не приймає повідомлення "
                "через цього бота."),
-        "tr": ("Ulaştığınız için teşekkürler. the owner şu anda bu bot "
+        "tr": ("Ulaştığınız için teşekkürler. Hossein şu anda bu bot "
                "üzerinden mesaj kabul etmiyor."),
         "az": ("Müraciət etdiyiniz üçün təşəkkürlər. Hüseyn hazırda bu bot "
                "vasitəsilə mesaj qəbul etmir."),
-        "es": ("Gracias por escribir. the owner no está aceptando mensajes a "
+        "es": ("Gracias por escribir. Hossein no está aceptando mensajes a "
                "través de este bot por ahora."),
-        "fr": ("Merci pour votre message. the owner n'accepte pas de messages "
+        "fr": ("Merci pour votre message. Hossein n'accepte pas de messages "
                "via ce bot pour le moment."),
-        "de": ("Danke für Ihre Nachricht. the owner nimmt derzeit keine "
+        "de": ("Danke für Ihre Nachricht. Hossein nimmt derzeit keine "
                "Nachrichten über diesen Bot entgegen."),
-        "it": ("Grazie per aver scritto. the owner al momento non accetta "
+        "it": ("Grazie per aver scritto. Hossein al momento non accetta "
                "messaggi tramite questo bot."),
-        "pt": ("Obrigado pela mensagem. the owner não está aceitando mensagens "
+        "pt": ("Obrigado pela mensagem. Hossein não está aceitando mensagens "
                "por este bot no momento."),
         "he": ("תודה על פנייתך. חוסיין אינו מקבל הודעות דרך הבוט הזה כרגע."),
         "hi": ("संपर्क करने के लिए धन्यवाद। होसैन इस समय इस बॉट के माध्यम से "
                "संदेश स्वीकार नहीं कर रहा है।"),
-        "zh": ("感谢你的联系。the owner 目前不通过这个机器人接收消息。"),
-        "ja": ("ご連絡ありがとうございます。the owner は現在このボット経由の"
+        "zh": ("感谢你的联系。Hossein 目前不通过这个机器人接收消息。"),
+        "ja": ("ご連絡ありがとうございます。Hossein は現在このボット経由の"
                "メッセージを受け付けていません。"),
-        "ko": ("연락해 주셔서 감사합니다. the owner은 현재 이 봇을 통해 메시지를 "
+        "ko": ("연락해 주셔서 감사합니다. Hossein은 현재 이 봇을 통해 메시지를 "
                "받고 있지 않습니다."),
     },
 }
@@ -2205,7 +2172,7 @@ CONTACT_TEXTS = {
 def contact_text(kind: str, language: str | None = None) -> str:
     """Contact notice in the person's own language (English fallback).
 
-    the owner asked on 2026-12-28 that people be answered in their own
+    Hossein asked on 2026-12-28 that people be answered in their own
     language; ``language`` comes from detect_language on their message
     plus Telegram's language_code.
     """
@@ -2217,7 +2184,7 @@ def contact_text(kind: str, language: str | None = None) -> str:
 # Owner /start stays bilingual (English, then Persian). Stranger and
 # approved-contact /start use contact_text in the person's language.
 OWNER_WELCOME_TEXT = (
-    "Hi the owner, I'm Pishi, your private assistant. This account has "
+    "Hi Hossein, I'm Pishi, your private assistant. This account has "
     "full owner access: just send a message and I'll answer here.\n\n"
     "سلام حسین، من پیشی‌ام، دستیار شخصی تو. این حساب دسترسی کامل صاحب "
     "بات رو داره: فقط پیام بفرست تا همین‌جا جوابت رو بدم.")
@@ -2243,7 +2210,7 @@ def _sender_label(record_or_entry: dict) -> str:
 
 def forward_record_to_owner(store: QueueStore, cfg: Config, client,
                             record: dict) -> dict:
-    """Forward one approved-contact message to the owner's private chat.
+    """Forward one approved-contact message to Hossein's private chat.
 
     A short header identifies the sender (forward attribution can be
     hidden by the sender's privacy settings), then forwardMessage delivers
@@ -2285,7 +2252,7 @@ def forward_record_to_owner(store: QueueStore, cfg: Config, client,
                 and "cannot be forwarded" not in str(exc):
             raise
         # Sender privacy can block forwarding; relay a plain copy of the
-        # text instead so the message still reaches the owner.
+        # text instead so the message still reaches Hossein.
         _map(client.send_message(
             owner_chat,
             text or "[media message that Telegram would not forward]"))
@@ -2566,6 +2533,8 @@ class TrackedClient:
         object.__setattr__(self, "_store", store)
 
     def __getattr__(self, name):
+        if name in TrackedClient._SEND_METHODS:
+            return lambda chat_id, *a, **kw: self._send(name, chat_id, a, kw)
         return getattr(object.__getattribute__(self, "_client"), name)
 
     def __setattr__(self, name, value):
@@ -2581,51 +2550,6 @@ class TrackedClient:
         result = getattr(self._client, name)(chat_id, *args, **kwargs)
         self._store.record_sent_messages(chat_id, self._ids_from(result))
         return result
-
-    def send_message(self, chat_id, *args, **kwargs):
-        return self._send("send_message", chat_id, args, kwargs)
-
-    def send_photo(self, chat_id, *args, **kwargs):
-        return self._send("send_photo", chat_id, args, kwargs)
-
-    def send_document(self, chat_id, *args, **kwargs):
-        return self._send("send_document", chat_id, args, kwargs)
-
-    def send_voice(self, chat_id, *args, **kwargs):
-        return self._send("send_voice", chat_id, args, kwargs)
-
-    def forward_message(self, chat_id, *args, **kwargs):
-        return self._send("forward_message", chat_id, args, kwargs)
-
-    def send_rich_message(self, chat_id, *args, **kwargs):
-        return self._send("send_rich_message", chat_id, args, kwargs)
-
-    def send_poll(self, chat_id, *args, **kwargs):
-        return self._send("send_poll", chat_id, args, kwargs)
-
-    def send_location(self, chat_id, *args, **kwargs):
-        return self._send("send_location", chat_id, args, kwargs)
-
-    def send_venue(self, chat_id, *args, **kwargs):
-        return self._send("send_venue", chat_id, args, kwargs)
-
-    def send_dice(self, chat_id, *args, **kwargs):
-        return self._send("send_dice", chat_id, args, kwargs)
-
-    def send_contact(self, chat_id, *args, **kwargs):
-        return self._send("send_contact", chat_id, args, kwargs)
-
-    def send_sticker(self, chat_id, *args, **kwargs):
-        return self._send("send_sticker", chat_id, args, kwargs)
-
-    def copy_message(self, chat_id, *args, **kwargs):
-        return self._send("copy_message", chat_id, args, kwargs)
-
-    def copy_messages(self, chat_id, *args, **kwargs):
-        return self._send("copy_messages", chat_id, args, kwargs)
-
-    def send_media_group(self, chat_id, *args, **kwargs):
-        return self._send("send_media_group", chat_id, args, kwargs)
 
     def delete_message(self, chat_id, message_id):
         result = self._client.delete_message(chat_id, message_id)
