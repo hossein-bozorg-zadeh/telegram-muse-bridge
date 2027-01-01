@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for the Telegram bridge. No network, no token.
 
-Run: python3 -m unittest discover -s tests -v
+Run: python3 -m unittest discover -s ~/workspace/telegram-bridge/tests -v
 """
 
 import json
@@ -13,7 +13,8 @@ from pathlib import Path
 
 BRIDGE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BRIDGE_DIR))
-sys.path.insert(0, str(BRIDGE_DIR / "connector"))
+sys.path.insert(
+    0, str(Path.home() / "workspace/custom-connectors/custom.telegram-bot/bin"))
 
 import tg  # noqa: E402
 from bridge_lib import (  # noqa: E402
@@ -34,7 +35,7 @@ BOT_ID = 555
 
 def make_cfg(**overrides):
     data = {"owner_ids": [OWNER], "group_ids": [GROUP],
-            "bot_username": "assistant_bot", "bot_id": BOT_ID,
+            "bot_username": "hossein_muse_bot", "bot_id": BOT_ID,
             "bot_name_keywords": ["Muse"]}
     data.update(overrides)
     return Config(data)
@@ -184,7 +185,8 @@ class TestChunking(unittest.TestCase):
             return {"message_id": len(sent)}
 
         client = tg.TelegramClient(transport=transport)
-        results = client.send_message(OWNER, "x" * 9000, reply_to_message_id=7)
+        results = client.send_message(OWNER, "x" * 9000, reply_to_message_id=7,
+                                      rich=False)
         self.assertEqual(len(results), 3)
         self.assertEqual(sent[0][1]["reply_to_message_id"], 7)
         self.assertNotIn("reply_to_message_id", sent[1][1])
@@ -246,18 +248,27 @@ class TestRelevance(unittest.TestCase):
                          ("queue", "contact_request"))
 
     def test_group_mention_gating(self):
+        # Owner-only in groups (2027-01-01): other members mirror only,
+        # never queued even when addressing the bot.
         base = dict(chat_id=GROUP, chat_type="supergroup", from_id=STRANGER)
+        for uid, kw in [(4, dict(text="hi @hossein_muse_bot please")),
+                        (6, dict(text="Muse, what do you think?")),
+                        (7, dict(text="thanks", reply_to_message={
+                            "message_id": 1, "from": {"id": BOT_ID}}))]:
+            self.assertEqual(self.decide(update(uid, **kw, **base)),
+                             ("drop", "group_non_owner_mirror_only"))
+        own = dict(chat_id=GROUP, chat_type="supergroup", from_id=OWNER)
         self.assertEqual(
-            self.decide(update(4, text="hi @assistant_bot please", **base))[0],
+            self.decide(update(41, text="hi @hossein_muse_bot please", **own))[0],
             "queue")
         self.assertEqual(
-            self.decide(update(5, text="just chatting", **base))[0], "drop")
+            self.decide(update(5, text="just chatting", **own))[0], "drop")
         self.assertEqual(
-            self.decide(update(6, text="Muse, what do you think?", **base))[0],
+            self.decide(update(61, text="Muse, what do you think?", **own))[0],
             "queue")
         self.assertEqual(
-            self.decide(update(7, text="thanks", reply_to_message={
-                "message_id": 1, "from": {"id": BOT_ID}}, **base))[0],
+            self.decide(update(71, text="thanks", reply_to_message={
+                "message_id": 1, "from": {"id": BOT_ID}}, **own))[0],
             "queue")
 
     def test_group_not_allowlisted_owner_mention_is_discovery(self):
@@ -265,12 +276,12 @@ class TestRelevance(unittest.TestCase):
         # never answered in the group.
         decision, reason = self.decide(update(
             8, chat_id=-100123, chat_type="group", from_id=OWNER,
-            text="@assistant_bot hi"))
+            text="@hossein_muse_bot hi"))
         self.assertEqual((decision, reason), ("queue", "group_discovery"))
         # Stranger in unknown group, and owner not addressing: dropped.
         self.assertEqual(self.decide(update(
             81, chat_id=-100123, chat_type="group", from_id=STRANGER,
-            text="@assistant_bot hi"))[0], "drop")
+            text="@hossein_muse_bot hi"))[0], "drop")
         self.assertEqual(self.decide(update(
             82, chat_id=-100123, chat_type="group", from_id=OWNER,
             text="just chatting"))[0], "drop")
@@ -401,7 +412,7 @@ class TestListener(TempStoreMixin, unittest.TestCase):
         notices = [c for c in client.calls if c[0] == "sendMessage"]
         self.assertEqual(len(notices), 1)
         self.assertEqual(notices[0][1], STRANGER)
-        self.assertIn("Assistant", notices[0][2])
+        self.assertIn("Pishi", notices[0][2])
         self.assertEqual(self.store.offset(), 3)
 
     def test_pairing_adoption_persists_owner_and_removes_flag(self):
@@ -542,10 +553,10 @@ class TestInstantCommands(TempStoreMixin, unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse_instant_command("/help"), "/help")
         self.assertEqual(
-            parse_instant_command("/status@assistant_bot", "assistant_bot"),
+            parse_instant_command("/status@hossein_muse_bot", "hossein_muse_bot"),
             "/status")
         self.assertIsNone(
-            parse_instant_command("/status@other_bot", "assistant_bot"))
+            parse_instant_command("/status@other_bot", "hossein_muse_bot"))
         self.assertIsNone(parse_instant_command("/unknown"))
         self.assertIsNone(parse_instant_command("hello"))
 
@@ -576,7 +587,7 @@ class TestInstantCommands(TempStoreMixin, unittest.TestCase):
         counters = listener.process_updates([
             update(1, chat_id=STRANGER, from_id=STRANGER, text="/help"),
             update(2, chat_id=GROUP, chat_type="supergroup", from_id=OWNER,
-                   text="/status @assistant_bot"),
+                   text="/status @hossein_muse_bot"),
         ])
         self.assertEqual(counters["commands"], 0)
         self.assertEqual(counters["dropped"], 0)
@@ -600,6 +611,10 @@ class TestCallbacks(TempStoreMixin, unittest.TestCase):
         group = normalize_update(callback_update(
             3, chat_id=GROUP, chat_type="supergroup", from_id=STRANGER))
         self.assertEqual(relevance(group, make_cfg()),
+                         ("drop", "group_non_owner_mirror_only"))
+        own_group = normalize_update(callback_update(
+            4, chat_id=GROUP, chat_type="supergroup", from_id=OWNER))
+        self.assertEqual(relevance(own_group, make_cfg()),
                          ("queue", "group_callback"))
 
     def test_listener_answers_callback_and_queues(self):
@@ -615,7 +630,7 @@ class TestCallbacks(TempStoreMixin, unittest.TestCase):
         cfg = make_cfg(); cfg.state_dir = self.state_dir
         listener = Listener(client, self.store, lambda: cfg)
         upd = update(1, chat_id=-100123, chat_type="group", from_id=OWNER,
-                     text="@assistant_bot hi")
+                     text="@hossein_muse_bot hi")
         upd["message"]["chat"]["title"] = "Secret Group"
         counters = listener.process_updates([upd])
         self.assertEqual(counters["queued"], 1)
@@ -639,7 +654,7 @@ class TestWorkerReply(TempStoreMixin, unittest.TestCase):
         client = FakeClient()
         result = worker.do_reply(
             self.store, self.cfg, update_id=1, token=claim["claim_token"],
-            chat_id=OWNER, message_id=10, text="salam Owner",
+            chat_id=OWNER, message_id=10, text="salam the owner",
             client=client, log_path=self.log_path)
         self.assertTrue(result["ok"])
         self.assertTrue(result["conversation_logged"])
@@ -647,7 +662,7 @@ class TestWorkerReply(TempStoreMixin, unittest.TestCase):
         self.assertEqual(sent[4], 42)  # thread auto from record
         log = self.log_path.read_text(encoding="utf-8")
         self.assertIn("salam", log)
-        self.assertIn("salam Owner", log)
+        self.assertIn("salam the owner", log)
         self.assertIn(f"chat_id={OWNER}", log)
         self.assertEqual(self.store.status_of(1), "handled")
         # Duplicate guard: second reply refused, nothing sent.
@@ -910,8 +925,8 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
         self.config_path = Path(self.tmp.name) / "local.json"
         self.config_path.write_text(json.dumps({
             "owner_ids": [OWNER], "group_ids": [GROUP],
-            "bot_username": "assistant_bot", "bot_id": BOT_ID,
-            "bot_name_keywords": ["Muse", "Assistant"],
+            "bot_username": "hossein_muse_bot", "bot_id": BOT_ID,
+            "bot_name_keywords": ["Muse", "Pishi"],
             "approved_contact_ids": [],
             "state_dir": str(self.state_dir)}), encoding="utf-8")
         self.client = FakeClient()
@@ -921,7 +936,7 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
     def cfg(self):
         return Config.load(self.config_path)
 
-    def stranger(self, uid, text="salam, can I reach Owner?", **kw):
+    def stranger(self, uid, text="salam, can I reach the owner?", **kw):
         upd = update(uid, chat_id=STRANGER, from_id=STRANGER, text=text, **kw)
         upd["message"]["from"]["username"] = "stranger_user"
         return upd
@@ -954,9 +969,9 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
         self.assertIn("still waiting", self.sent_to(STRANGER)[1][2])
 
     def test_persian_notice_language(self):
-        # People are answered in their own language.
-        self.listener.process_updates([self.stranger(1, "سلام مالک کجاست؟")])
-        self.assertIn("دستیار شخصی مالک", self.sent_to(STRANGER)[0][2])
+        # People are answered in their own language (the owner, 2026-12-28).
+        self.listener.process_updates([self.stranger(1, "سلام حسین کجاست؟")])
+        self.assertIn("دستیار شخصی حسین", self.sent_to(STRANGER)[0][2])
         self.assertEqual(self.store.get_contact(STRANGER)["language"], "fa")
 
     def test_approve_forwards_pending_confirms_and_is_idempotent(self):
@@ -995,11 +1010,11 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
         self.assertEqual(self.store.status_of(3), "handled")
 
     def test_approve_empty_and_unforwardable_do_not_block_queue(self):
-        # Live case: first pending message was empty and
+        # Live case 2026-12-28: first pending message was empty and
         # Telegram refused to forward it, blocking the real message
         # behind it and the approval confirmation.
         self.listener.process_updates([
-            self.stranger(1, ""), self.stranger(2, "سلام دستیار")])
+            self.stranger(1, ""), self.stranger(2, "سلام پیشی")])
         self.client.forward_error = RuntimeError(
             "Telegram API error 400: Bad Request: "
             "the message can't be forwarded")
@@ -1010,29 +1025,29 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
         self.assertTrue(result["confirmation_sent"])
         owner_texts = [c[2] for c in self.sent_to(OWNER)]
         self.assertTrue(any("empty or unsupported" in t for t in owner_texts))
-        self.assertIn("سلام دستیار", owner_texts)
+        self.assertIn("سلام پیشی", owner_texts)
 
     def test_owner_reply_to_forwarded_message_relays_to_contact(self):
         self.listener.process_updates([self.stranger(1), self.stranger(2)])
         approve_contact(self.store, self.cfg(), self.client, STRANGER)
         # Forwarded original of update 2 (message_id 20) lands in the
-        # owner's chat as message 1020; Owner replies to it.
+        # owner's chat as message 1020; the owner replies to it.
         self.assertIsNotNone(self.store.get_relay(OWNER, 1020))
         counters = self.listener.process_updates([update(
-            10, text="سلام الکس",
+            10, text="سلام امیر",
             reply_to_message={"message_id": 1020,
                               "from": {"id": BOT_ID}})])
         self.assertEqual(counters["queued"], 0)  # relayed, not queued
         relayed = [c for c in self.sent_to(STRANGER)
-                   if "سلام الکس" in c[2]]
+                   if "سلام امیر" in c[2]]
         self.assertEqual(len(relayed), 1)
-        self.assertTrue(relayed[0][2].startswith("مالک: "))
+        self.assertTrue(relayed[0][2].startswith("حسین: "))
         self.assertEqual(relayed[0][3], 20)  # replies to original
         self.assertTrue(any("Sent to" in c[2]
                             for c in self.sent_to(OWNER)))
         # A normal owner reply to a non-relay message still queues.
         counters = self.listener.process_updates([update(
-            11, text="just chatting with Assistant",
+            11, text="just chatting with Pishi",
             reply_to_message={"message_id": 424242,
                               "from": {"id": BOT_ID}})])
         self.assertEqual(counters["queued"], 1)
@@ -1041,15 +1056,15 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
         guest = {"update_id": 50, "guest_message": {
             "message_id": 500, "date": 1700000000,
             "chat": {"id": -100777, "type": "supergroup", "title": "Some group"},
-            "from": {"id": STRANGER, "first_name": "Alex",
+            "from": {"id": STRANGER, "first_name": "Amir",
                      "username": "stranger_user", "language_code": "fa"},
-            "guest_bot_caller_user": {"id": STRANGER, "first_name": "Alex",
+            "guest_bot_caller_user": {"id": STRANGER, "first_name": "Amir",
                                       "username": "stranger_user",
                                       "language_code": "fa"},
             "guest_bot_caller_chat": {"id": -100777, "type": "supergroup",
                                       "title": "Some group"},
             "guest_query_id": "gq-123",
-            "text": "@assistant_bot سلام، ساعت چنده؟"}}
+            "text": "@hossein_muse_bot سلام، ساعت چنده؟"}}
         counters = self.listener.process_updates([guest])
         self.assertEqual(counters["queued"], 1)
         claim = self.store.claim()
@@ -1136,7 +1151,7 @@ class TestApprovedContacts(TempStoreMixin, unittest.TestCase):
                          ("/approve", "123"))
 
     def test_media_from_unapproved_never_downloaded(self):
-        upd = self.stranger(1, "", caption="photo for Owner",
+        upd = self.stranger(1, "", caption="photo for the owner",
                             photo=[{"file_id": "p1", "file_unique_id": "u",
                                     "width": 10, "height": 10}])
         self.listener.process_updates([upd])
@@ -1237,7 +1252,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
             jpg = root / "cat.jpg"; jpg.write_bytes(b"\xff\xd8fake")
             client = tg.TelegramClient(transport=transport,
                                        attachment_root=root)
-            self.assertTrue(client.set_my_name("Assistant"))
+            self.assertTrue(client.set_my_name("Pishi"))
             self.assertTrue(client.set_my_commands(
                 [{"command": "help", "description": "Show help"}]))
             self.assertTrue(client.set_my_profile_photo(jpg))
@@ -1249,7 +1264,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
             png = root / "cat.png"; png.write_bytes(b"x")
             with self.assertRaises(ValueError):
                 client.set_my_profile_photo(png)
-        self.assertEqual(calls[0], ("setMyName", {"name": "Assistant"}, None))
+        self.assertEqual(calls[0], ("setMyName", {"name": "Pishi"}, None))
         self.assertEqual(calls[1][0], "setMyCommands")
         method, payload, files = calls[2]
         self.assertEqual(method, "setMyProfilePhoto")
@@ -1271,7 +1286,8 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
                     description="Bad Request: can't parse entities")
             return {"message_id": 7}
         client = tg.TelegramClient(transport=transport)
-        sent = client.send_message(OWNER, "<b>hi", parse_mode="HTML")
+        sent = client.send_message(OWNER, "<b>hi", parse_mode="HTML",
+                                   rich=False)
         self.assertEqual(sent[0]["message_id"], 7)
         self.assertEqual(attempts, ["HTML", None])
         # Non-parse errors do not fall back.
@@ -1280,7 +1296,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
                                    description="chat not found")
         with self.assertRaises(tg.TelegramError):
             tg.TelegramClient(transport=boom).send_message(
-                OWNER, "hi", parse_mode="HTML")
+                OWNER, "hi", parse_mode="HTML", rich=False)
 
     def test_worker_reply_parse_mode_and_voice(self):
         client = FakeClient()
@@ -1310,7 +1326,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         claim = self.store.claim()
         result = worker.do_reply(
             self.store, cfg, update_id=1, token=claim["claim_token"],
-            chat_id=OWNER, message_id=10, text="سلام مالک، هوای آمل خوب است",
+            chat_id=OWNER, message_id=10, text="سلام حسین، هوای آمل خوب است",
             client=client, voice=True,
             voice_runner=_fake_voice_runner,
             log_path=Path(self.tmp.name) / "conversation.md")
@@ -1318,12 +1334,12 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertTrue(result["voice"]["ok"])
         self.assertTrue(any(c[0] == "sendVoice" for c in client.calls))
         # Order: ack first, then voice, then full text — a slow Persian
-        # synthesis must never look like a text-only reply.
+        # synthesis must never look like a text-only reply (2026-12-30).
         kinds = [c[0] for c in client.calls
                  if c[0] in ("sendMessage", "sendVoice")]
         self.assertEqual(kinds, ["sendMessage", "sendVoice", "sendMessage"])
         self.assertIn("ویس", client.calls[0][2])
-        self.assertIn("سلام مالک", client.calls[-1][2])
+        self.assertIn("سلام حسین", client.calls[-1][2])
 
     def test_voice_failure_sends_text_with_note(self):
         client = FakeClient()
@@ -1336,13 +1352,13 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
             raise RuntimeError("tts down")
         result = worker.do_reply(
             self.store, cfg, update_id=1, token=claim["claim_token"],
-            chat_id=OWNER, message_id=10, text="سلام مالک",
+            chat_id=OWNER, message_id=10, text="سلام حسین",
             client=client, voice=True, voice_runner=boom,
             log_path=Path(self.tmp.name) / "conversation.md")
         self.assertTrue(result["ok"])
         self.assertFalse(result["voice"]["ok"])
         texts = [c[2] for c in client.calls if c[0] == "sendMessage"]
-        self.assertIn("سلام مالک", texts)
+        self.assertIn("سلام حسین", texts)
         self.assertTrue(any("ویس ساخته نشد" in t for t in texts))
 
     def test_persian_tts_lexicon_chunking_and_routing(self):
@@ -1357,9 +1373,9 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertTrue(all(len(c) <= 100 for c in chunks))
         self.assertEqual(" ".join(chunks).count("جمله"), 30)
         # Routing follows the dominant script.
-        self.assertTrue(worker._is_persian_dominant("سلام مالک hello"))
+        self.assertTrue(worker._is_persian_dominant("سلام حسین hello"))
         self.assertFalse(worker._is_persian_dominant(
-            "hello owner, this is mostly English سلام"))
+            "hello the owner, this is mostly English سلام"))
 
     def test_persian_voice_file_fake_runner(self):
         calls = []
@@ -1368,7 +1384,7 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
             return _fake_voice_runner(argv, inp)
         with tempfile.TemporaryDirectory() as tmp:
             ogg = worker.generate_voice_file(
-                "سلام مالک، هوای آمل آفتابی است", runner=runner,
+                "سلام حسین، هوای آمل آفتابی است", runner=runner,
                 out_dir=Path(tmp))
             self.assertTrue(ogg.is_file())
             self.assertEqual(ogg.suffix, ".ogg")
@@ -1585,10 +1601,11 @@ class TestIdentityFormattingInlinePost(TempStoreMixin, unittest.TestCase):
         self.assertEqual(len(answers), 2)
         owner_results = answers[0][2]
         self.assertEqual(owner_results[0]["title"],
-                         "Ask Assistant: weather")
+                         "Ask Pishi: weather")
         self.assertEqual(
-            owner_results[0]["input_message_content"]["message_text"],
-            "Assistant, weather")
+            owner_results[0]["input_message_content"]["rich_message"]
+            ["markdown"],
+            "Pishi, weather")
         self.assertEqual(answers[1][2], [])
         self.assertIn("Private bot", answers[1][3])
 
@@ -1604,7 +1621,7 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
 
     def cfg2(self):
         return make_cfg(owner_ids=[OWNER, self.OWNER2],
-                        bot_name_keywords=["Assistant", "دستیار"])
+                        bot_name_keywords=["Pishi", "پیشی"])
 
     def listener2(self, client):
         cfg = self.cfg2()
@@ -1616,10 +1633,10 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
                                       from_id=self.OWNER2))
         self.assertEqual(relevance(rec, cfg), ("queue", "owner_private"))
         rec = normalize_update(update(2, chat_id=GROUP, chat_type="group",
-                                      from_id=self.OWNER2, text="Assistant hi"))
+                                      from_id=self.OWNER2, text="Pishi hi"))
         self.assertEqual(relevance(rec, cfg), ("queue", "group_keyword"))
         rec = normalize_update(update(3, chat_id=-100123, chat_type="group",
-                                      from_id=self.OWNER2, text="دستیار سلام"))
+                                      from_id=self.OWNER2, text="پیشی سلام"))
         self.assertEqual(relevance(rec, cfg), ("queue", "group_discovery"))
 
     def test_second_owner_instant_start_help_and_inline(self):
@@ -1641,7 +1658,7 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
         self.assertNotIn("/post", sent[0][2])
         self.assertIn("/help", sent[1][2])
         answers = [c for c in client.calls if c[0] == "answerInlineQuery"]
-        self.assertIn("Ask Assistant", answers[0][2][0]["title"])
+        self.assertIn("Ask Pishi", answers[0][2][0]["title"])
         self.assertEqual(self.store.summary()["counts"], {})
 
     def test_stranger_start_notice_always_in_own_language(self):
@@ -1697,18 +1714,19 @@ class TestSecondOwnerAndEnglishSystemText(TempStoreMixin, unittest.TestCase):
 
 
 def _fake_voice_runner(argv, inp):
-    """Pretend tts + ffmpeg succeeded, creating the output file."""
+    """Pretend tts/pocket + ffmpeg succeeded, creating the output file."""
     import subprocess as _sp
     if any("gemini_tts" in a for a in argv):
         Path(argv[argv.index("--out") + 1]).write_bytes(b"ogg")
     elif "piper_tts" in argv:
         # piper: python -m piper_tts -m model.onnx -f out.wav -- text
         Path(argv[argv.index("-f") + 1]).write_bytes(b"wav")
-    elif any("tts_onnx" in a for a in argv):  # pocket Persian TTS -> wav
-        Path(argv[4]).write_bytes(b"wav")
+    elif any("tts_onnx" in a for a in argv):
+        # pocket: python tts_onnx.py <text> <voice.wav> <out.wav> --seed 42
+        Path(argv[-3]).write_bytes(b"wav")
     elif "tts" in argv[0]:
         Path(argv[argv.index("--output") + 1]).write_bytes(b"mp3")
-    else:  # ffmpeg ... in.mp3 ... out.ogg
+    else:  # ffmpeg ... in.mp3/in.wav ... out.ogg
         Path(argv[-1]).write_bytes(b"ogg")
     return _sp.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -1749,10 +1767,11 @@ class TestInlineFirstAndChosen(TempStoreMixin, unittest.TestCase):
         self.assertEqual(len(answers), 2)
         self.assertLessEqual(len(answers[0][2][0]["title"]), 80)
         self.assertTrue(answers[0][2][0]["title"].endswith("…"))
-        self.assertEqual(answers[1][2][0]["title"], "Ask Assistant")
+        self.assertEqual(answers[1][2][0]["title"], "Ask Pishi")
         self.assertEqual(
-            answers[1][2][0]["input_message_content"]["message_text"],
-            "Assistant, hello")
+            answers[1][2][0]["input_message_content"]["rich_message"]
+            ["markdown"],
+            "Pishi, hello")
 
     def test_inline_non_owner_button_and_chosen_result(self):
         client = FakeClient(batches=[[]])
@@ -1761,16 +1780,16 @@ class TestInlineFirstAndChosen(TempStoreMixin, unittest.TestCase):
             {"update_id": 1, "inline_query": {
                 "id": "q1", "from": {"id": STRANGER}, "query": "hi"}},
             {"update_id": 2, "chosen_inline_result": {
-                "result_id": "ask-assistant", "from": {"id": OWNER},
+                "result_id": "ask-pishi", "from": {"id": OWNER},
                 "query": "weather"}},
             {"update_id": 2, "chosen_inline_result": {
-                "result_id": "ask-assistant", "from": {"id": OWNER},
+                "result_id": "ask-pishi", "from": {"id": OWNER},
                 "query": "weather"}},
         ])
         answers = [c for c in client.calls if c[0] == "answerInlineQuery"]
         self.assertEqual(answers[0][2], [])
         self.assertEqual(answers[0][4]["button"],
-                         {"text": "Private bot — message Assistant",
+                         {"text": "Private bot — message Pishi",
                           "start_parameter": "start"})
         self.assertNotIn("switch_pm_text", answers[0][4])
         self.assertEqual(counters["chosen_inline_results"], 1)
@@ -1792,8 +1811,8 @@ class TestInlineFirstAndChosen(TempStoreMixin, unittest.TestCase):
         self.assertEqual(counters["duplicates"], 1)
 
 
-def chosen(uid, *, from_id=OWNER, query="weather in the city",
-           inline_message_id="im-1", result_id="ask-assistant"):
+def chosen(uid, *, from_id=OWNER, query="weather in Amol",
+           inline_message_id="im-1", result_id="ask-pishi"):
     result = {"result_id": result_id, "from": {"id": from_id},
               "query": query}
     if inline_message_id is not None:
@@ -1805,7 +1824,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
     """Inline answers by editing, without bot group membership."""
 
     def make_listener(self, client):
-        cfg = make_cfg(bot_name_keywords=["Assistant", "دستیار"])
+        cfg = make_cfg(bot_name_keywords=["Pishi", "پیشی"])
         cfg.state_dir = self.state_dir
         return Listener(client, self.store, lambda: cfg), cfg
 
@@ -1819,10 +1838,10 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         record = self.store.get_record(1)
         self.assertEqual(record["kind"], "inline_question")
         self.assertEqual(record["reason"], "inline_question")
-        self.assertEqual(record["query"], "weather in the city")
-        self.assertEqual(record["text"], "weather in the city")
+        self.assertEqual(record["query"], "weather in Amol")
+        self.assertEqual(record["text"], "weather in Amol")
         self.assertEqual(record["inline_message_id"], "im-1")
-        self.assertEqual(record["result_id"], "ask-assistant")
+        self.assertEqual(record["result_id"], "ask-pishi")
         self.assertIsNone(record["chat_id"])
         self.assertTrue(record["is_owner"])
 
@@ -1855,9 +1874,9 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
                   if c[0] == "answerInlineQuery"][0][2][0]
         self.assertEqual(
             result["description"],
-            "Assistant answers by editing this message — works in any chat")
+            "Pishi answers by editing this message — works in any chat")
         button = result["reply_markup"]["inline_keyboard"][0][0]
-        self.assertEqual(button["callback_data"], "assistant-inline-wait")
+        self.assertEqual(button["callback_data"], "pishi-inline-wait")
 
     def test_wait_button_click_acknowledged_not_queued(self):
         client = FakeClient()
@@ -1865,7 +1884,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         counters = listener.process_updates([{
             "update_id": 1, "callback_query": {
                 "id": "cb9", "from": {"id": STRANGER},
-                "inline_message_id": "im-1", "data": "assistant-inline-wait"}}])
+                "inline_message_id": "im-1", "data": "pishi-inline-wait"}}])
         self.assertEqual(counters["queued"], 0)
         self.assertEqual(counters["dropped"], 1)
         answers = [c for c in client.calls
@@ -1894,7 +1913,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         self.assertIsNone(edits[0][2])                  # no chat_id
         self.assertEqual(
             edits[0][4],
-            "Assistant, weather in the city\n\n🐱 Sunny, 12 degrees.")
+            "Assistant, weather in Amol\n\n🐱 Sunny, 12 degrees.")
         self.assertEqual(edits[0][6], [])               # button removed
         self.assertEqual([c for c in client.calls
                           if c[0] == "sendMessage"], [])
@@ -1941,7 +1960,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         # Same question visible in the allowlisted group, then chosen.
         listener.process_updates([
             update(1, chat_id=GROUP, chat_type="supergroup",
-                   from_id=OWNER, text="Assistant, weather in the city"),
+                   from_id=OWNER, text="Pishi, weather in Amol"),
             chosen(2),
         ])
         record = self.store.get_record(2)
@@ -1967,19 +1986,19 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         self.assertEqual(self.store.status_of(2), "handled")
 
     def test_recent_same_query_only_matches_handled(self):
-        # Incident: a pending group copy whose reply later
+        # Incident 2026-12-27: a pending group copy whose reply later
         # 403'd suppressed the inline edit, leaving no answer anywhere.
         for status in ("pending", "claimed", "failed", "cancelled",
                        "handled"):
             with self.subTest(status=status), \
                     tempfile.TemporaryDirectory() as td:
                 store = QueueStore(Path(td) / "state")
-                cfg = make_cfg(bot_name_keywords=["Assistant", "دستیار"])
+                cfg = make_cfg(bot_name_keywords=["Pishi", "پیشی"])
                 cfg.state_dir = Path(td) / "state"
                 listener = Listener(FakeClient(), store, lambda: cfg)
                 listener.process_updates([
                     update(1, chat_id=GROUP, chat_type="supergroup",
-                           from_id=OWNER, text="Assistant, weather in the city"),
+                           from_id=OWNER, text="Pishi, weather in Amol"),
                     chosen(2),
                 ])
                 if status != "pending":
@@ -2009,7 +2028,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         listener, cfg = self.make_listener(client)
         listener.process_updates([
             update(1, chat_id=GROUP, chat_type="supergroup",
-                   from_id=OWNER, text="Assistant, weather in the city"),
+                   from_id=OWNER, text="Pishi, weather in Amol"),
             chosen(2),
         ])
         token, records = self.claim_one()
@@ -2032,7 +2051,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         listener, cfg = self.make_listener(client)
         listener.process_updates([
             update(1, chat_id=GROUP, chat_type="supergroup",
-                   from_id=OWNER, text="Assistant, weather in the city"),
+                   from_id=OWNER, text="Pishi, weather in Amol"),
             chosen(2),
         ])
         result = self.store.cancel_record(1, "403; answered via inline")
@@ -2058,7 +2077,7 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
         listener, cfg = self.make_listener(client)
         listener.process_updates([
             update(1, chat_id=-100123, chat_type="supergroup",
-                   from_id=OWNER, text="Assistant, weather in the city"),
+                   from_id=OWNER, text="Pishi, weather in Amol"),
             chosen(2),
         ])
         record = self.store.get_record(2)
@@ -2098,7 +2117,10 @@ class TestInlineAnswers(TempStoreMixin, unittest.TestCase):
             client.edit_message_text("hi", inline_message_id="x",
                                      chat_id=OWNER, message_id=5)
         with self.assertRaises(ValueError):
-            client.edit_message_text("x" * 4097, inline_message_id="x")
+            client.edit_message_text("x" * 32769, inline_message_id="x")
+        with self.assertRaises(ValueError):
+            client.edit_message_text("x" * 4097, inline_message_id="x",
+                                     rich=False)
         with self.assertRaises(ValueError):
             client.edit_message_text("", inline_message_id="x")
 
@@ -2364,7 +2386,9 @@ class TestLunaAdditions(TempStoreMixin, unittest.TestCase):
 
         client = tg.TelegramClient(transport=transport)
         self.assertTrue(client.send_message_draft(OWNER, 42, "working"))
-        self.assertEqual(sent[-1][0], "sendMessageDraft")
+        self.assertEqual(sent[-1][0], "sendRichMessageDraft")
+        self.assertEqual(sent[-1][1]["rich_message"]["markdown"],
+                         "working")
         with self.assertRaises(ValueError):
             client.send_message_draft(OWNER, 0, "x")
         client.edit_message_reply_markup(OWNER, 7, [])
@@ -2381,7 +2405,7 @@ class TestLunaAdditions(TempStoreMixin, unittest.TestCase):
 class TestUrlKeywordAndGuardian(unittest.TestCase):
     """2026-12-30 regressions: URL-only group message + guardian restart."""
 
-    def group_rec(self, uid, text, from_id=STRANGER, **extra):
+    def group_rec(self, uid, text, from_id=OWNER, **extra):
         return normalize_update(update(
             uid, chat_id=GROUP, chat_type="supergroup",
             from_id=from_id, text=text, **extra))
@@ -2808,11 +2832,18 @@ class TestMtprotoDisabledByDefault(unittest.TestCase):
 
     def test_all_actions_refuse_when_disabled(self):
         import io
+        import tempfile
         from contextlib import redirect_stdout
+        from pathlib import Path
         import mtproto_client
+        # Isolated empty config: live local.json may have MTProto enabled
+        # by the owner, which must not change this disabled-path test.
+        empty = Path(tempfile.mkdtemp()) / "empty.json"
+        empty.write_text("{}", encoding="utf-8")
         for argv in (["connect"], ["whoami"], ["list-chats"],
                      ["read-history", "123"], ["send", "123", "hi"],
                      ["delete", "123", "1"]):
+            argv = ["--config", str(empty)] + argv
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = mtproto_client.main(argv)
@@ -2826,6 +2857,20 @@ class TestMtprotoDisabledByDefault(unittest.TestCase):
             from unittest import mock
             with mock.patch.dict(os.environ, {}, clear=True):
                 mtproto_client.credentials()
+
+    def test_interactive_credentials_prompt_not_stored(self):
+        import os
+        from unittest import mock
+        import mtproto_client
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch("builtins.input", return_value="123456"), \
+                mock.patch("mtproto_client.getpass.getpass",
+                           return_value="deadbeefsecret"):
+            self.assertEqual(
+                mtproto_client.credentials(interactive=True),
+                (123456, "deadbeefsecret"))
+            # Prompted values are not written back to the environment.
+            self.assertNotIn("TG_MTPROTO_API_HASH", os.environ)
 
     def test_listener_worker_do_not_import_mtproto(self):
         for name in ("listener.py", "worker.py"):
@@ -2880,6 +2925,49 @@ class GapBatch12Tests(unittest.TestCase):
             client2.send_message(1, "# hi", rich=True)
         self.assertEqual(len(calls2), 1)  # no fallback send after 429
 
+    def test_rich_is_default_everywhere(self):
+        # the owner 2026-12-31: every text output is a Rich Message
+        # (Bot API 10.5) — plain send, buttons, HTML, edits, guest.
+        client, calls = self._client(lambda m, p: {"message_id": 7})
+        client.send_message(1, "سلام")
+        self.assertEqual(calls[-1][0], "sendRichMessage")
+        self.assertEqual(calls[-1][1]["rich_message"]["markdown"], "سلام")
+        self.assertTrue(calls[-1][1]["rich_message"]["is_rtl"])
+        client.send_message(1, "pick", buttons=[[
+            {"text": "Yes", "callback_data": "y"}]])
+        self.assertEqual(calls[-1][0], "sendRichMessage")
+        self.assertEqual(calls[-1][1]["reply_markup"]["inline_keyboard"]
+                         [0][0]["text"], "Yes")
+        client.send_message(1, "<b>hi</b>", parse_mode="HTML")
+        self.assertEqual(calls[-1][1]["rich_message"]["html"], "<b>hi</b>")
+        client.edit_message_text("جواب", inline_message_id="im-1",
+                                 buttons=[])
+        self.assertEqual(calls[-1][0], "editMessageText")
+        self.assertEqual(calls[-1][1]["rich_message"]["markdown"], "جواب")
+        self.assertNotIn("text", calls[-1][1])
+        client.answer_guest_query("g1", "hello guest")
+        content = calls[-1][1]["result"]["input_message_content"]
+        self.assertEqual(content["rich_message"]["markdown"],
+                         "hello guest")
+
+    def test_rich_rejection_falls_back_plain_once(self):
+        def handler(method, payload):
+            if "rich_message" in str(payload) or \
+                    method == "sendRichMessage":
+                raise tg.TelegramError("rich unsupported", error_code=400)
+            return {"message_id": 8}
+        client, calls = self._client(handler)
+        out = client.send_message(1, "hi", buttons=[[
+            {"text": "Yes", "callback_data": "y"}]])
+        self.assertEqual(out[0]["message_id"], 8)
+        self.assertEqual([c[0] for c in calls],
+                         ["sendRichMessage", "sendMessage"])
+        client.edit_message_text("hi", chat_id=1, message_id=5)
+        self.assertEqual(calls[-1][1]["text"], "hi")
+        client.answer_guest_query("g1", "hi guest")
+        content = calls[-1][1]["result"]["input_message_content"]
+        self.assertEqual(content["message_text"], "hi guest")
+
     def test_poll_location_dice_contact_pin_copy_media_group(self):
         client, calls = self._client(lambda m, p: {"message_id": 3})
         client.send_poll(1, "Q?", ["a", "b"], quiz=True, correct_option_id=1)
@@ -2928,6 +3016,9 @@ class GapBatch12Tests(unittest.TestCase):
             "user": {"id": STRANGER, "first_name": "S"},
             "old_reaction": [], "new_reaction": [
                 {"type": "emoji", "emoji": "❤️"}]}})
+        self.assertEqual(event_decision(rec, cfg),
+                         ("drop", "reaction_group_non_owner"))
+        rec["from_id"] = OWNER
         self.assertEqual(event_decision(rec, cfg), ("queue", "reaction"))
         self.assertIn("❤️", rec["text"])
         rec2 = normalize_reaction_update({"update_id": 2, "message_reaction": {
@@ -2944,6 +3035,7 @@ class GapBatch12Tests(unittest.TestCase):
         self.assertTrue(cfg.rich_messages); self.assertTrue(cfg.auto_rtl)
         cfg2 = make_cfg(rich_messages=False, auto_rtl=False)
         self.assertFalse(cfg2.rich_messages); self.assertFalse(cfg2.auto_rtl)
+
 
 class GapBatch34Tests(TempStoreMixin, unittest.TestCase):
     """Doctor/latency + video/transcribe/stream/export (2026-12-30)."""
@@ -3184,6 +3276,7 @@ class GapBatch56Tests(TempStoreMixin, unittest.TestCase):
         self.assertNotEqual(self.store.status_info(5).get("status"),
                             "handled")
 
+
 class GapBatch78Tests(TempStoreMixin, unittest.TestCase):
     """Batch7 routing/webhook/mod/ambient + batch8 pairing/rotation/
     task-board/console/keepawake (2026-12-30)."""
@@ -3223,7 +3316,7 @@ class GapBatch78Tests(TempStoreMixin, unittest.TestCase):
             update(1, chat_id=GROUP, chat_type="supergroup",
                    from_id=STRANGER, text="ambient chatter one"),
             update(2, chat_id=GROUP, chat_type="supergroup",
-                   from_id=STRANGER, text="Muse what was said?")])
+                   from_id=OWNER, text="Muse what was said?")])
         claim = self.store.claim(10)
         self.assertEqual(len(claim["records"]), 1)
         ctx = claim["records"][0].get("ambient_context") or []
@@ -3500,6 +3593,7 @@ class Gap9Tests(unittest.TestCase):
             self.assertFalse(getattr(cfg, attr), attr)
         self.assertEqual(cfg.topic_labels, {})
 
+
 class LinkAnalysisTests(TempStoreMixin, unittest.TestCase):
     def make_listener(self, client, cfg=None):
         return Listener(client, self.store, lambda: cfg or make_cfg())
@@ -3610,6 +3704,7 @@ class LinkAnalysisTests(TempStoreMixin, unittest.TestCase):
             2, text="https://example.com/b")])
         self.assertNotEqual(self.store.get_record(2).get("kind"),
                             "link_analysis")
+
 
 class ScaffoldTests(TempStoreMixin, unittest.TestCase):
     def test_multi_platform_status_and_normalize(self):
