@@ -3,7 +3,7 @@
 Owner private queued for agent; approved contacts forwarded to owner,
 never queued/answered; strangers approval-pending notice + queued
 contact_request; groups: owner only + allowlisted + addressed
-(other members mirror only, never agent-answered, the owner
+(other members mirror only, never agent-answered, Hossein
 2027-01-01); channels discovery/mirror only. Mirror unaffected."""
 import sys, time
 from pathlib import Path
@@ -51,12 +51,87 @@ def addressed(msg, cfg):
     return (reply.get("from") or {}).get("id") == cfg.get("bot_id")
 
 def should_queue_group(msg, cfg):
-    """Agent queue in a Bale group: the owner only, allowlisted/mirrored
+    """Agent queue in a Bale group: Hossein only, allowlisted/mirrored
     group, and addressed. Other members mirror only."""
     chat = msg.get("chat") or {}
     return ((msg.get("from") or {}).get("id") in cfg.get("owner_ids", [])
             and C.group_allowlisted(chat.get("id"), cfg)
             and addressed(msg, cfg))
+
+def forward_owner_files_to_mac(client, msg, cfg):
+    """Owner Bale private media -> store/index + encrypted copy to the
+    Bale archive group only (private gets a text notice), so the Mac
+    receiver (pishi-bale.sh) can pick it up via the mailbox.
+    Needed because this listener consumes getUpdates (the Mac receiver
+    polling the same bot races it and usually loses), and with mirror
+    off nothing else stored/returned the file. Returns count sent."""
+    media = M.extract_media(msg)
+    if not media: return 0
+    chat_id = (msg.get("chat") or {}).get("id")
+    sent = 0
+    import files_index as _FI
+    import file_crypto as _FC
+    caption = msg.get("caption") or ""
+    for m in media:
+        try:
+            dup = _FI.check_incoming(m.get("file_name"),
+                                     m.get("file_size"), source="bale")
+            if dup:  # already have it: log + reply, no re-download
+                try: client.send_message(chat_id, _FI.duplicate_text(dup))
+                except Exception: pass
+                continue
+            path = client.download_media(m["file_id"], m.get("file_name"))
+            origin_mac = False
+            if _FC.is_encrypted(path):
+                # Encrypted in transit -> decrypt on arrival (server).
+                dest, meta = _FC.decrypt_received(
+                    path, caption, Path(path).parent)
+                path, name = str(dest), meta.get("name") or dest.name
+                origin_mac = meta.get("origin") == "mac"
+            else:
+                name = m.get("file_name")
+            row = _FI.store_file(path, name=name,
+                                 source="bale", kind=m["kind"])
+            try: Path(path).unlink(missing_ok=True)
+            except Exception: pass
+            # Ref to the original Bale message: re-download later.
+            try:
+                _FI.add_refs(row["id"], [{
+                    "platform": "bale", "chat_id": chat_id,
+                    "message_id": msg.get("message_id"),
+                    "file_id": m.get("file_id"), "encrypted": False,
+                    "archive": False, "caption": caption,
+                    "ts": __import__("time").time()}])
+            except Exception:
+                pass
+            if row.get("duplicate"):
+                try: client.send_message(chat_id, _FI.duplicate_text(row))
+                except Exception: pass
+                continue
+            if origin_mac:
+                # Sent from the Mac itself (old script, private): archive
+                # copy to the archive group, notice private, no bounce.
+                try:
+                    out = _FI.archive_copy(row["id"], clients={"bale": client})
+                    if out.get("bale") in ("archived", "already"):
+                        _FI.delete_stored(row["id"], reason="mac upload archived")
+                except Exception: pass
+                try: client.send_message(chat_id,
+                    f"📥🔐 {row['name']} توی گروه آرشیو بله سیو شد 📦؛ توی /files هست.")
+                except Exception: pass
+                continue
+            toast = _FI.resend("bale", chat_id, row["id"],
+                               clients={"bale": client})
+            if toast.startswith("✅"): sent += 1
+            try: client.send_message(chat_id,
+                f"📥 {row['name']} رمزنگاری‌شده توی گروه آرشیو بله سیو شد 📦؛ "
+                "روی مک receive بزن و گزینهٔ ۱ رو بزن تا مستقیم از بله بگیرتش."
+                if toast.startswith("✅") else toast)
+            except Exception: pass
+        except Exception as e:
+            try: client.send_message(chat_id, f"⚠️ فایل ذخیره نشد: {e}")
+            except Exception: pass
+    return sent
 
 def handle_private(client, u, msg, cfg):
     """Returns True if fully handled (not queued/mirrored)."""
@@ -64,6 +139,21 @@ def handle_private(client, u, msg, cfg):
     chat_id = (msg.get("chat") or {}).get("id")
     text = msg.get("text") or ""
     if uid in cfg.get("owner_ids", []):
+        # Mac encryption key registration (owner private only). Never
+        # queued/mirrored/logged; best-effort delete of the key message.
+        if text.strip().startswith("/mackey"):
+            import file_crypto as _FC
+            parts = text.strip().split()
+            try:
+                _FC.register_key(parts[1] if len(parts) > 1 else "")
+                client.send_message(chat_id,
+                    "🔐 کلید رمز مک ثبت شد حسین؛ از این به بعد فایل‌ها "
+                    "رمزنگاری‌شده جابه‌جا می‌شن و روی مک باز می‌شن.")
+            except Exception:
+                client.send_message(chat_id, "⚠️ کلید رمز معتبر نبود.")
+            try: client.delete_message(chat_id, msg.get("message_id"))
+            except Exception: pass
+            return True
         # Owner reply to forwarded contact -> relay, no queue/mirror.
         try:
             if C.relay_owner_reply(client, msg):
@@ -103,6 +193,10 @@ def handle_private(client, u, msg, cfg):
                 import downloader
                 client.send_message(chat_id, downloader.start_download(_t, cfg))
                 return True
+        # Owner file: store + send back for Mac receiver (see helper),
+        # regardless of mirror on/off. Still mirror + queue in caller.
+        try: forward_owner_files_to_mac(client, msg, cfg)
+        except Exception: pass
         return False  # owner message: mirror + queue in caller
     # Approved contact: forward to owner, never answer/obey/queue.
     if C.status_of(uid, cfg) == "approved":
@@ -125,6 +219,12 @@ def handle_private(client, u, msg, cfg):
 
 def main():
     client = BaleClient(); offset = None
+    try:
+        import mac_mailbox as _MB
+        _MB.start_poller(BaleClient)
+        _MB.publish(client)
+    except Exception:
+        pass
     recs = B.latest()
     if recs: offset = max(recs) + 1
     while True:
@@ -138,6 +238,12 @@ def main():
                     try:
                         cmsg = cb.get("message") or {}
                         if (cb.get("from") or {}).get("id") in cfg.get("owner_ids", []):
+                            if str(cb.get("data") or "").startswith("job:"):
+                                import jobs as _J
+                                _jr = _J.handle_callback("bale", (cb.get("from") or {}).get("id"), cb.get("data"), cfg)
+                                try: client.answer_callback_query(cb.get("id"), _jr[0] if _jr else "")
+                                except Exception: pass
+                                offset = u["update_id"] + 1; continue
                             lr = handle_link_callback(cb, cfg)
                             if lr:
                                 text, toast = lr
@@ -198,8 +304,12 @@ def main():
                 if _chat.get("type") in ("group", "supergroup", "channel"):
                     # Bot added (new_chat_members) or first message seen here:
                     # one-time greeting with ID + per-mirror toggle button.
-                    try: M.greet_bale_chat(_chat, cfg, {"bale": client})
+                    _gr = None
+                    try: _gr = M.greet_bale_chat(_chat, cfg, {"bale": client})
                     except Exception: pass
+                    if _gr == "archive":
+                        # Archive group: no mirror, no agent queue.
+                        offset = u["update_id"] + 1; continue
                     if msg.get("new_chat_members") or msg.get("left_chat_member"):
                         offset = u["update_id"] + 1; continue
                 if not msg or (msg.get("from") or {}).get("is_bot") \
